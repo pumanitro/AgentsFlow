@@ -13,8 +13,9 @@
     "build:electron": "tsc -p electron/tsconfig.json",
     "start": "cross-env NODE_ENV=production electron dist/electron/electron/main.js",
     "package": "npm run build && electron-builder",
-    "rebuild": "electron-rebuild -f -w node-pty,@parcel/watcher",
-    "test": "tsc -p electron/tsconfig.json && node --test \"dist/electron/electron/**/*.test.js\""
+    "rebuild": "node scripts/patch-node-pty.cjs && electron-rebuild -f -w node-pty,@parcel/watcher",
+    "test": "tsc -p electron/tsconfig.json && node --test \"dist/electron/electron/**/*.test.js\"",
+    "postinstall": "node scripts/patch-node-pty.cjs"
   },
   "dependencies": {
     "@blocknote/ariakit": "^0.51.4",
