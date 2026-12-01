@@ -1832,6 +1832,10 @@ const keeperDeps: keeper.KeeperDeps = {
   memLevel: () => guard.getMemLevel(),
   readKillsSince: (offset) => readKillLogSince(offset),
   nudge: nudgeConversation,
+  approve: (conv) => {
+    const live = store.getConversation(conv.id) ?? conv;
+    return pty.sendToSession({ sessionId: live.sessionId, attachId: live.daemonShort || live.sessionId.slice(0, 8), text: '', keys: '\r' });
+  },
   relaunch: relaunchConversation,
   notify: notifyUser,
   onSnapshot: (s) => {

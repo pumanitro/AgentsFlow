@@ -14,6 +14,11 @@
 //     agent carries on down whichever branch it guessed. So a question, a
 //     permission prompt or a blocked job is a STALL: a badge and one
 //     notification, zero keystrokes.
+//   - Except one: a FOREVER chat parked on a tool-permission prompt is
+//     approved (Enter on the default "1. Yes"). The user declared it should
+//     never stop, and Claude Code's bypass-immune checks (e.g. "can't rule out
+//     a dangerous removal") otherwise freeze an unattended loop for hours.
+//     Questions the AGENT asks still stall — only the tool dialog is answered.
 //   - A rate-limited chat belongs to limit-watch, which has to switch accounts
 //     before a nudge can do any good. Two loops typing into one session is how
 //     a chat gets "continue" twice.
@@ -72,7 +77,8 @@ export type KeeperDecision =
   | { action: 'stalled'; why: string }                                                   // badge + one notification, zero nudges
   | { action: 'nudge'; cause: Exclude<KeeperCause, 'daemon-dead' | 'rate-limit'>; text: string; consumeDeferred: string[]; consumeKills: number }
   | { action: 'relaunch'; cause: 'daemon-dead'; prompt: string }
-  | { action: 'completed'; why: string };
+  | { action: 'completed'; why: string }
+  | { action: 'approve'; why: 'permission' };                                            // Enter on a Forever chat's permission prompt
 
 const ASKING = /\b(should I|do you want|which (one|option)|let me know)\b/i;
 
@@ -134,6 +140,12 @@ export function stallReason(f: Pick<ChatFacts, 'conv' | 'liveRow' | 'lastAssista
   return null;
 }
 
+/** The live row says Claude Code itself is showing a tool-permission dialog. */
+export function isPermissionPrompt(f: Pick<ChatFacts, 'liveRow'>): boolean {
+  const status = (f.liveRow?.status || '').toLowerCase();
+  return status === 'waiting' && /permission/i.test(f.liveRow?.waitingFor || '');
+}
+
 const CAPPED: KeeperDecision = { action: 'none', why: 'cap' };
 
 export function decide(f: ChatFacts): KeeperDecision {
@@ -149,6 +161,9 @@ export function decide(f: ChatFacts): KeeperDecision {
 
   // Working is the contract being met.
   if ((f.liveRow?.status || '').toLowerCase() === 'busy') return { action: 'none', why: 'busy' };
+
+  // A Forever chat stuck on a tool-permission dialog: answer "Yes".
+  if (isPermissionPrompt(f) && conv.contract === 'forever') return { action: 'approve', why: 'permission' };
 
   // Waiting on the user: never nudge.
   const stall = stallReason(f);

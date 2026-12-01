@@ -51,6 +51,8 @@ export interface KeeperDeps {
   memLevel: () => MemLevel;                                                      // guard.getMemLevel()
   readKillsSince: (offset: number) => { entries: KillLogEntry[]; offset: number }; // guard/kill-log.readKillLogSince
   nudge: (conv: Conversation, text: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Presses Enter in the chat's open dialog (the default "1. Yes" of a permission prompt). Optional: absent ⇒ the prompt stays a stall. */
+  approve?: (conv: Conversation) => Promise<{ ok: boolean; error?: string }>;
   relaunch: (conv: Conversation, prompt: string) => Promise<{ ok: boolean; daemonShort?: string; error?: string }>;
   notify: (title: string, body: string) => void;
   onSnapshot: (s: KeeperSnapshot) => void;
@@ -259,6 +261,7 @@ function detailFor(t: Tracked, memLevel: MemLevel, now: number, paused: string |
   const d = t.decision;
   if (d.action === 'stalled') return t.stall ?? 'waiting for you';
   if (d.action === 'completed') return 'said it has finished';
+  if (d.action === 'approve') return 'asked for permission — answering yes (forever chat)';
   if (paused && (d.action === 'relaunch' || d.action === 'nudge')) return `on hold — ${paused}`;
   if (d.action === 'relaunch') return 'not running — restarting it in the background';
   if (d.action === 'nudge') {
@@ -451,6 +454,7 @@ async function pass(deps: KeeperDeps): Promise<void> {
       now,
     };
     let decision = decide(facts);
+    if (decision.action === 'approve' && !deps.approve) decision = { action: 'stalled', why: 'waiting' };
     // `--resume` needs a transcript to resume from; an unopened fork has none.
     if (decision.action === 'relaunch' && !signals) decision = { action: 'none', why: 'no-transcript' };
 
@@ -493,6 +497,11 @@ async function pass(deps: KeeperDeps): Promise<void> {
       console.log('[agentsflow][keeper] until-done chat reached its finish line', { title: t.conv.title });
     }
   }
+
+  // --- permission prompts on Forever chats: approve every one, uncapped -----
+  // Not a nudge (nothing is typed into the composer), so it neither spends nor
+  // waits on the nudge budget.
+  for (const t of tracked) if (t.decision.action === 'approve') await approve(deps, t, now);
 
   // --- the one action ------------------------------------------------------
   // Least recently nudged first, so one chat that keeps stopping cannot starve
@@ -548,6 +557,18 @@ async function pass(deps: KeeperDeps): Promise<void> {
     snapshot = { at: new Date(now).toISOString(), ...body };
     try { deps.onSnapshot(snapshot); } catch { /* the window may be gone */ }
   }
+}
+
+async function approve(deps: KeeperDeps, t: Tracked, now: number): Promise<void> {
+  const live = deps.getConversation(t.conv.id);
+  if (!live || live.contract !== 'forever' || !deps.approve) return;
+  let result: { ok: boolean; error?: string };
+  try { result = await deps.approve(live); } catch (err) { result = { ok: false, error: (err as Error)?.message ?? String(err) }; }
+  console.log(`[agentsflow][keeper] approve permission prompt`, { title: t.conv.title, ok: result.ok, error: result.error });
+  pushRecent({
+    at: new Date(now).toISOString(), conversationId: t.conv.id, title: t.conv.title, cause: 'permission', ok: result.ok,
+    detail: result.ok ? 'answered yes to a permission prompt' : `could not answer the permission prompt (${result.error || 'unknown error'})`,
+  });
 }
 
 async function act(deps: KeeperDeps, t: Tracked, now: number): Promise<void> {

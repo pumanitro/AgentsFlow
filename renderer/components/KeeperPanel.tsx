@@ -39,6 +39,7 @@ const CAUSE_LABEL: Record<KeeperCause, string> = {
   'memory-deferred': 'memory freed up',
   'killed-workload': 'its work was stopped to save memory',
   'rate-limit': 'hit a usage limit',
+  permission: 'asked for permission (answered yes)',
 };
 
 const SOURCE_LABEL: Record<ContractSource, string> = {

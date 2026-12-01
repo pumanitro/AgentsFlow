@@ -1142,7 +1142,7 @@ export interface SearchResult {
 // ---- Run contracts & the Keeper -------------------------------------------
 export type RunContract = 'once' | 'until-done' | 'forever';
 export type ContractSource = 'chip' | 'skill' | 'inferred' | 'default';
-export type KeeperCause = 'stopped-short' | 'daemon-dead' | 'memory-deferred' | 'killed-workload' | 'rate-limit';
+export type KeeperCause = 'stopped-short' | 'daemon-dead' | 'memory-deferred' | 'killed-workload' | 'rate-limit' | 'permission';
 
 export interface KeeperConvState {
   nudgesAt: number[];            // epoch ms of nudges+relaunches in the trailing hour (pruned by the Keeper)

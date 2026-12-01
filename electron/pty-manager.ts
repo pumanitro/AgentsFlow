@@ -938,15 +938,17 @@ export async function sendToSession(opts: {
   text: string;
   /** True once the message is visibly accepted. Polled; must be cheap. */
   verify?: () => boolean;
+  /** Raw keystrokes written as-is (no submit, no verify) — e.g. '\r' to confirm an open dialog. Replaces `text`. */
+  keys?: string;
 }): Promise<NudgeResult> {
   const text = opts.text.trim();
-  if (!text) return { ok: false, error: 'nothing to send' };
+  if (!text && !opts.keys) return { ok: false, error: 'nothing to send' };
 
   // 1) A PTY we already own — the chat is open, or a resume session is live.
   const existing = findLivePtyForSession(opts.sessionId);
   if (existing) {
     try {
-      const landed = await typeAndConfirm(existing, text, opts.verify);
+      const landed = opts.keys ? (existing.write(opts.keys), true) : await typeAndConfirm(existing, text, opts.verify);
       if (!landed) return { ok: false, error: 'the open session did not accept the message' };
       console.log('[agentsflow][nudge] sent through the open session', { sessionId: opts.sessionId, text });
       return { ok: true, via: 'open-chat' };
@@ -1002,7 +1004,7 @@ export async function sendToSession(opts: {
 
   let landed: boolean;
   try {
-    landed = await typeAndConfirm(pty, text, opts.verify);
+    landed = opts.keys ? (pty.write(opts.keys), true) : await typeAndConfirm(pty, text, opts.verify);
   } catch (err) {
     killHeadless(pty);
     return { ok: false, error: `typing into the session failed: ${(err as Error)?.message ?? err}` };

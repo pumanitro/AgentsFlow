@@ -109,6 +109,16 @@ test('status waiting (a permission prompt) ⇒ stalled', () => {
   assert.deepEqual(d, { action: 'stalled', why: 'waiting' });
 });
 
+test('forever chat on a permission prompt ⇒ approve (Enter on "Yes")', () => {
+  const d = decide(facts({ liveRow: row({ status: 'waiting', waitingFor: 'permission prompt' }) }, { status: 'waiting', contract: 'forever' }));
+  assert.deepEqual(d, { action: 'approve', why: 'permission' });
+});
+
+test('until-done chat on a permission prompt still stalls; forever chat asking a question still stalls', () => {
+  assert.equal(decide(facts({ liveRow: row({ status: 'waiting', waitingFor: 'permission prompt' }) }, { contract: 'until-done' })).action, 'stalled');
+  assert.equal(decide(facts({ lastAssistantText: 'Which would you like?' }, { contract: 'forever' })).action, 'stalled');
+});
+
 test('question text ⇒ stalled with zero nudges, however long it has been idle', () => {
   const d = decide(facts({ lastAssistantText: 'I can do A or B.\n\nWhich would you like?', idleSinceMs: NOW - 60 * 60_000 }));
   assert.deepEqual(d, { action: 'stalled', why: 'question' });
