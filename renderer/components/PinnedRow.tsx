@@ -184,11 +184,11 @@ export default function PinnedRow({ conv, onAttach, onSaveTitle, onMarkDone, onA
             {KEEPER_STALLED_LABEL}
           </span>
         )}
-        {conv.keeper?.keptAlive && (
+        {conv.keeper?.keptAlive && (conv.contract === 'forever' || conv.contract === 'until-done') && (
           <span
             className="shrink-0 text-[11px] font-semibold leading-none px-1.5 py-1 rounded border whitespace-nowrap"
             style={{ color: KEEPER_TICK_COLOR, borderColor: KEEPER_TICK_COLOR, backgroundColor: contractTint(KEEPER_TICK_COLOR, 0x33) }}
-            title="The Keeper is keeping this chat going until its work is finished"
+            title={`${conv.contract === 'forever' ? 'Forever' : 'Until done'} — the Keeper keeps this chat going${conv.contractSource === 'skill' ? ' (turned on from inside the chat)' : conv.contractSource === 'inferred' ? ' (guessed from what the chat is doing)' : ''}. Stop it with "Stop" on the Keeper card.`}
           >
             {KEEPER_KEPT_ALIVE_LABEL}
           </span>

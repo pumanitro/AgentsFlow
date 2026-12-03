@@ -3610,12 +3610,14 @@ function localSlashCommands(dirPath: string | null): Map<string, SlashCommand> {
 // ordinary prompt that names no command.
 function contractFromPrompt(prompt: string, dir: TrackedDirectory): RunContract | undefined {
   if (dir.remote) return undefined;
-  const names = Array.from(prompt.matchAll(/(?:^|\s)\/([A-Za-z0-9][\w:.-]*)/g), (m) => m[1]);
-  if (names.length === 0) return undefined;
+  const calls = Array.from(prompt.matchAll(/(?:^|\s)\/([A-Za-z0-9][\w:.-]*)(?:[ \t]+(\S+))?/g), (m) => ({ name: m[1], arg: (m[2] ?? '').toLowerCase() }));
+  if (calls.length === 0) return undefined;
   try {
     const commands = localSlashCommands(dir.path);
-    for (const name of names) {
+    for (const { name, arg } of calls) {
       const contract = commands.get(name)?.contract;
+      // "/forever stop|off|once" is the skill's own off switch, not a declaration.
+      if (contract && (arg === 'stop' || arg === 'off' || arg === 'once')) return undefined;
       if (contract) return contract;
     }
   } catch (err) {

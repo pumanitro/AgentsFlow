@@ -365,6 +365,13 @@ async function pass(deps: KeeperDeps): Promise<void> {
   const tracked: Tracked[] = [];
   const followed = new Set<string>();
   for (const conv0 of all) {
+    // A badge outlives its contract otherwise: once a chat is set back to Once,
+    // or settles unpinned, nothing below looks at it again, so a "kept alive"
+    // left on the row would stay on screen for good.
+    const untracked = !isKeepable(conv0) || (!isArmed(conv0.contract) && conv0.contract !== undefined);
+    if (untracked && (conv0.keeper?.keptAlive || (!isKeepable(conv0) && conv0.keeper?.stalled))) {
+      try { deps.updateConversation(conv0.id, { keeper: { ...conv0.keeper, keptAlive: false, stalled: null } }); } catch { /* next tick */ }
+    }
     if (!isKeepable(conv0)) continue;
     let conv = conv0;
     const liveRow = findLiveRow(conv, rows) ?? null;

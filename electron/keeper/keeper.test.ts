@@ -854,3 +854,17 @@ test('recent keeps the newest twenty, newest first', async () => {
   assert.equal(r[19].conversationId, w.nudges[5].id);
   w.cleanup();
 });
+
+test('a stale "kept alive" badge is cleared once the chat is no longer under a contract', async () => {
+  const stale = { nudgesAt: [], stalled: null, keptAlive: true };
+  const w = world([
+    conv({ contract: 'once', keeper: stale }),
+    conv({ id: 'b', sessionId: SID_B, daemonShort: 'bbbb2222', title: 'Chat B', contract: 'forever', state: 'done', pinned: false, keeper: stale }),
+  ]);
+  w.rows = [liveRow(SID_A)];
+  await w.tick();
+  const cleared = new Map(w.updates.map((u) => [u.id, u.patch.keeper?.keptAlive]));
+  assert.equal(cleared.get('a'), false, 'switched back to once → badge cleared');
+  assert.equal(cleared.get('b'), false, 'settled, unpinned chat → badge cleared');
+  w.cleanup();
+});
