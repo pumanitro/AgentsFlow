@@ -362,7 +362,7 @@ function resolveAgentForPerf(q: sysmon.AgentQuery): sysmon.AgentIdentity | null 
   return {
     conversationId: conv.id,
     sessionId: conv.sessionId || sid,
-    title: conv.displayName || conv.title || null,
+    title: conv.title || conv.description || null,
     peer: dir?.displayName ?? null,
     status: conv.status ?? null,
   };

@@ -3,8 +3,8 @@ import { api } from '../lib/ipc';
 import type { PerfActionRow, PerfAgentRow, PerfHistory, PerfHistoryPoint, PerfSnapshot, PerfToolCategory, TrackedDirectory } from '../../shared/types';
 import PerfAsk from './PerfAsk';
 import { Row, SectionLabel, SEV_COLOR } from './PerfBits';
-import GuardSection, { GUARD_LEVEL_LONG, GUARD_LEVEL_SHORT, useGuardSnapshot } from './GuardSection';
-import ServicesSection, { useServicesSnapshot } from './ServicesSection';
+import { GUARD_LEVEL_LONG, GUARD_LEVEL_SHORT, useGuardSnapshot } from './GuardSection';
+import HeavyChats from './HeavyChats';
 import { GUARD_LEVEL_COLOR } from '../lib/contract';
 import { LineChart, OTHER_COLOR, PALETTE, type Series } from './PerfCharts';
 import {
@@ -164,7 +164,6 @@ export default function PerfLauncher({ dirs = [], targetDir = null, onSend }: Pe
   const verdict = snap ? perfVerdict(snap) : null;
   const color = verdict ? SEV_COLOR[verdict.severity] : undefined;
   const guard = useGuardSnapshot(open ? GUARD_OPEN_REFRESH_MS : GUARD_CLOSED_REFRESH_MS);
-  const services = useServicesSnapshot(open ? GUARD_OPEN_REFRESH_MS : GUARD_CLOSED_REFRESH_MS);
   const memLevel = guard.snap ? (guard.snap.level in GUARD_LEVEL_COLOR ? guard.snap.level : 'unknown') : null;
   const perfTitle = verdict ? `Performance: ${verdict.badgeLong} — ${verdict.reason}` : unavailable ? 'Performance monitor (restart the app to enable)' : 'Performance monitor';
   return (
@@ -195,12 +194,12 @@ export default function PerfLauncher({ dirs = [], targetDir = null, onSend }: Pe
           </span>
         )}
       </button>
-      {open && <PerfModal onClose={() => setOpen(false)} dirs={dirs} targetDir={targetDir} onSend={onSend} guard={guard} services={services} />}
+      {open && <PerfModal onClose={() => setOpen(false)} dirs={dirs} targetDir={targetDir} onSend={onSend} />}
     </>
   );
 }
 
-function PerfModal({ onClose, dirs, targetDir, onSend, guard, services }: { onClose: () => void; guard: ReturnType<typeof useGuardSnapshot>; services: ReturnType<typeof useServicesSnapshot> } & PerfLauncherProps) {
+function PerfModal({ onClose, dirs, targetDir, onSend }: { onClose: () => void } & PerfLauncherProps) {
   const [view, setView] = usePersisted<PerfView>('agentsflow:perf:view', 'timeline');
   const [rangeKey, setRangeKey] = usePersisted<string>('agentsflow:perf:range', '15');
   const range = RANGES.find((r) => r.key === rangeKey);
@@ -239,9 +238,6 @@ function PerfModal({ onClose, dirs, targetDir, onSend, guard, services }: { onCl
 
   const verdict = snap ? perfVerdict(snap) : null;
   const color = verdict ? SEV_COLOR[verdict.severity] : undefined;
-  const memLevel = guard.snap ? (guard.snap.level in GUARD_LEVEL_COLOR ? guard.snap.level : 'unknown') : null;
-  const guardRef = useRef<HTMLDivElement | null>(null);
-  const showGuard = () => guardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   const openLog = () => {
     const a = api();
     if (snap?.logPath && typeof a.revealInFinder === 'function') void a.revealInFinder(snap.logPath);
@@ -265,18 +261,6 @@ function PerfModal({ onClose, dirs, targetDir, onSend, guard, services }: { onCl
                 <span className={`inline-block w-1.5 h-1.5 rounded-full ${verdict.severity === 'danger' ? 'animate-pulse' : ''}`} style={{ backgroundColor: color }} aria-hidden="true" />
                 {verdict.badgeLong}
               </span>
-            )}
-            {memLevel && (
-              <button
-                type="button"
-                onClick={showGuard}
-                className="text-[10px] font-mono flex items-center gap-1.5 px-1.5 py-0.5 rounded border border-border hover:border-accent hover:bg-panel whitespace-nowrap"
-                style={{ color: GUARD_LEVEL_COLOR[memLevel] }}
-                title="Memory guard — click to jump to it"
-              >
-                <span className={`inline-block w-1.5 h-1.5 rounded-full ${memLevel === 'critical' ? 'animate-pulse' : ''}`} style={{ backgroundColor: GUARD_LEVEL_COLOR[memLevel] }} aria-hidden="true" />
-                {GUARD_LEVEL_LONG[memLevel]}
-              </button>
             )}
           </div>
           {/* View switch + (Timeline only) the time range. One row, scoping
@@ -331,26 +315,7 @@ function PerfModal({ onClose, dirs, targetDir, onSend, guard, services }: { onCl
           ) : (
             <PerfBody snap={snap} uiFrameGapMs={uiFrameGapMs} onOpenLog={openLog} loading={loading} layout="wide" />
           )}
-          {/* The memory guard sits under both views: it has its own data
-              source, so it shows even while the monitor above is still sampling. */}
-          <div ref={guardRef} className="mt-1 border-t border-border">
-            <GuardSection
-              snap={guard.snap}
-              onPins={(patch) => void guard.setPins(patch)}
-              layout="wide"
-              unavailable={guard.unavailable || guard.failed}
-            />
-          </div>
-          {/* Sleeping services: what Peers Flow puts to sleep when idle and
-              wakes on demand. Its own data source too, like the guard. */}
-          <div className="mt-1 border-t border-border">
-            <ServicesSection
-              snap={services.snap}
-              act={services.act}
-              layout="wide"
-              unavailable={services.unavailable || services.failed}
-            />
-          </div>
+          {snap && <div className="mt-1 border-t border-border"><HeavyChats rows={snap.agents?.rows} /></div>}
         </div>
         {/* Ask about what is on screen: freezes this window's samples into a
             report and starts a session that already has them. Outside the
