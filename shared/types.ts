@@ -882,6 +882,8 @@ export interface AgentsFlowApi {
   // onConversationsPatched: a running app's preload can predate them, so every
   // renderer call site uses `api().x?.()` and degrades until restart.
   setConversationContract?: (id: string, contract: RunContract) => Promise<void>; // 'convs:setContract'
+  getAutoApprove?: () => Promise<boolean>; // 'autoApprove:get' — global Auto-yes (☰ Settings)
+  setAutoApprove?: (on: boolean) => Promise<boolean>; // 'autoApprove:set'
   getKeeperSnapshot?: () => Promise<KeeperSnapshot>; // 'keeper:snapshot'
   onKeeperUpdated?: (cb: (s: KeeperSnapshot) => void) => () => void; // push 'keeper:updated'
   getGuardSnapshot?: () => Promise<GuardSnapshot>; // 'guard:snapshot'

@@ -262,6 +262,7 @@ function mockServiceSet(id: string, patch: Partial<Pick<MockService, 'pinned' | 
 
 export function createMockApi(): AgentsFlowApi {
   let state = load();
+  let mockAutoApprove = false;
 
   const routineState = buildMockRoutines(state.directories, Date.now());
   const routinesSnapshot = (): RoutinesSnapshot => ({ routines: routineState.routines, runs: routineState.runs, now: new Date().toISOString() });
@@ -992,6 +993,8 @@ export function createMockApi(): AgentsFlowApi {
     onConversationsPatched: () => () => undefined,
     // Run contracts, the Keeper and the memory guard. No main process here, so
     // the contract is real mock state and the two snapshots are a fixed sample.
+    getAutoApprove: async () => mockAutoApprove,
+    setAutoApprove: async (on) => (mockAutoApprove = on),
     setConversationContract: async (id, contract) => {
       state.conversations = state.conversations.map((c) =>
         c.id === id

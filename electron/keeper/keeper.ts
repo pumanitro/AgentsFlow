@@ -36,6 +36,7 @@ import {
   KEEPER_TICK_MS, LIVE_ROWS_FRESH_MS, MAX_NUDGES_PER_HOUR, NUDGE_COOLDOWN_MS,
   decide, hhmm, isIdle, lastNudgeMs, nudgesLeft,
   type ChatFacts, type KeeperDecision,
+  isPermissionPrompt,
 } from './keeper-policy';
 import { DEFERRED_TTL_MS } from './paths';
 import { forgetTranscriptSignals, readTranscriptSignals, type TranscriptSignals } from './transcript-signals';
@@ -53,6 +54,8 @@ export interface KeeperDeps {
   nudge: (conv: Conversation, text: string) => Promise<{ ok: boolean; error?: string }>;
   /** Presses Enter in the chat's open dialog (the default "1. Yes" of a permission prompt). Optional: absent ⇒ the prompt stays a stall. */
   approve?: (conv: Conversation) => Promise<{ ok: boolean; error?: string }>;
+  /** Global Auto-yes (☰ Settings): approve permission prompts in EVERY chat, whatever its contract. */
+  autoApproveAll?: () => boolean;
   relaunch: (conv: Conversation, prompt: string) => Promise<{ ok: boolean; daemonShort?: string; error?: string }>;
   notify: (title: string, body: string) => void;
   onSnapshot: (s: KeeperSnapshot) => void;
@@ -364,6 +367,8 @@ async function pass(deps: KeeperDeps): Promise<void> {
 
   const tracked: Tracked[] = [];
   const followed = new Set<string>();
+  let autoAll = false;
+  try { autoAll = !!deps.autoApproveAll?.(); } catch { autoAll = false; }
   for (const conv0 of all) {
     // A badge outlives its contract otherwise: once a chat is set back to Once,
     // or settles unpinned, nothing below looks at it again, so a "kept alive"
@@ -378,6 +383,12 @@ async function pass(deps: KeeperDeps): Promise<void> {
     const deferred = markers.filter((m) => ownsSession(conv, m.marker.sessionId));
     const kills = pendingKills.get(conv.id) ?? [];
     const hasPending = deferred.length > 0 || kills.length > 0;
+    // Global Auto-yes (☰ Settings): answer Claude Code's permission dialog in
+    // any chat, whatever its contract. Forever chats get the same via decide().
+    if (autoAll && conv.contract !== 'forever' && deps.approve && isPermissionPrompt({ liveRow })) {
+      await approve(deps, { conv } as Tracked, now);
+      continue;
+    }
     // Worth a transcript read: a chat under a contract, one owed a retry, or a
     // running chat nobody gave a contract to (it may be visibly looping).
     if (!isArmed(conv.contract) && !hasPending && !(conv.contract === undefined && liveRow)) continue;
@@ -568,7 +579,9 @@ async function pass(deps: KeeperDeps): Promise<void> {
 
 async function approve(deps: KeeperDeps, t: Tracked, now: number): Promise<void> {
   const live = deps.getConversation(t.conv.id);
-  if (!live || live.contract !== 'forever' || !deps.approve) return;
+  let autoAll = false;
+  try { autoAll = !!deps.autoApproveAll?.(); } catch { autoAll = false; }
+  if (!live || !(live.contract === 'forever' || autoAll) || !deps.approve) return;
   let result: { ok: boolean; error?: string };
   try { result = await deps.approve(live); } catch (err) { result = { ok: false, error: (err as Error)?.message ?? String(err) }; }
   console.log(`[agentsflow][keeper] approve permission prompt`, { title: t.conv.title, ok: result.ok, error: result.error });

@@ -1832,6 +1832,7 @@ const keeperDeps: keeper.KeeperDeps = {
   memLevel: () => guard.getMemLevel(),
   readKillsSince: (offset) => readKillLogSince(offset),
   nudge: nudgeConversation,
+  autoApproveAll: () => store.getAutoApprove(),
   approve: (conv) => {
     const live = store.getConversation(conv.id) ?? conv;
     return pty.sendToSession({ sessionId: live.sessionId, attachId: live.daemonShort || live.sessionId.slice(0, 8), text: '', keys: '\r' });
@@ -1880,6 +1881,14 @@ const RUN_CONTRACTS: readonly RunContract[] = ['once', 'until-done', 'forever'];
 function isRunContract(v: unknown): v is RunContract {
   return typeof v === 'string' && (RUN_CONTRACTS as readonly string[]).includes(v);
 }
+
+ipcMain.handle('autoApprove:get', () => store.getAutoApprove());
+ipcMain.handle('autoApprove:set', (_e, on: boolean) => {
+  const saved = store.setAutoApprove(on === true);
+  console.log('[agentsflow][keeper] auto-yes', saved ? 'on' : 'off');
+  if (saved) void keeper.runKeeperOnce(keeperDeps); // answer prompts already open
+  return saved;
+});
 
 ipcMain.handle('convs:setContract', (_e, id: string, contract: RunContract): void => {
   if (!isRunContract(contract)) throw new Error('Unknown run contract');

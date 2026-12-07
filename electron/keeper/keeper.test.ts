@@ -371,6 +371,22 @@ test('a permission prompt is a stall that names what it waits for', async () => 
   w.cleanup();
 });
 
+test('global auto-yes: any chat gets Enter on its permission prompt; switched off ⇒ stall', async () => {
+  const w = world([conv({ status: 'waiting', contract: 'once' })]);
+  const approved: string[] = [];
+  let on = true;
+  w.deps.autoApproveAll = () => on;
+  w.deps.approve = async (c) => { approved.push(c.id); return { ok: true }; };
+  w.rows = [liveRow(SID_A, { status: 'waiting', waitingFor: 'permission prompt' })];
+  await w.tick();
+  assert.deepEqual(approved, ['a']);
+  assert.equal(w.nudges.length, 0);
+  on = false;
+  await w.tick();
+  assert.deepEqual(approved, ['a']);
+  w.cleanup();
+});
+
 test('the stalled badge clears when the chat moves on', async () => {
   const w = world();
   w.rows = [liveRow(SID_A)];

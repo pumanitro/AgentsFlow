@@ -21,6 +21,8 @@ interface StoreShape {
   accounts: Account[];
   activeAccountId: string | null;
   rotationPolicy: RotationPolicy;
+  // Auto-yes: the Keeper answers "1. Yes" to Claude Code permission prompts in every chat.
+  autoApprove: boolean;
   // The Codex sign-ins, beside the Claude pool above. There is no app-wide
   // provider to record: every conversation carries its own (see Conversation).
   codexAccounts: CodexAccount[];
@@ -305,6 +307,7 @@ function load(): StoreShape {
     accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
     activeAccountId: typeof parsed.activeAccountId === 'string' ? parsed.activeAccountId : null,
     rotationPolicy: sanitizeRotationPolicy(parsed.rotationPolicy),
+    autoApprove: parsed.autoApprove === true,
     // An `activeProvider` written by an older build is read past: a provider is
     // a property of each conversation now, not of the app.
     codexAccounts: Array.isArray(parsed.codexAccounts) ? parsed.codexAccounts : [],
@@ -369,6 +372,7 @@ function serializeSplit(s: StoreShape, now: number): { hotJson: string; coldJson
     accounts: s.accounts,
     activeAccountId: s.activeAccountId,
     rotationPolicy: s.rotationPolicy,
+    autoApprove: s.autoApprove,
     codexAccounts: s.codexAccounts,
     conversations: hot,
   });
@@ -583,6 +587,15 @@ export const store = {
     const s = load();
     s.codexAccounts = s.codexAccounts.filter((a) => a.id !== id);
     save();
+  },
+  getAutoApprove(): boolean {
+    return load().autoApprove === true;
+  },
+  setAutoApprove(on: boolean): boolean {
+    const s = load();
+    s.autoApprove = on === true;
+    save();
+    return s.autoApprove;
   },
   getRotationPolicy(): RotationPolicy {
     return load().rotationPolicy;

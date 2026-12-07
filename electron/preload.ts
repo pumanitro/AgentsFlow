@@ -122,6 +122,8 @@ const api: AgentsFlowApi = {
   },
   // Run contracts, the Keeper and the memory guard (electron/keeper, electron/guard).
   setConversationContract: (id, contract) => ipcRenderer.invoke('convs:setContract', id, contract),
+  getAutoApprove: () => ipcRenderer.invoke('autoApprove:get'),
+  setAutoApprove: (on) => ipcRenderer.invoke('autoApprove:set', on),
   getKeeperSnapshot: () => ipcRenderer.invoke('keeper:snapshot'),
   onKeeperUpdated: (cb) => {
     const listener = (_e: IpcRendererEvent, snapshot: KeeperSnapshot) => cb(snapshot);

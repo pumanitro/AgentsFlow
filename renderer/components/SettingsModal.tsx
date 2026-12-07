@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { api } from '../lib/ipc';
 import { useUIState } from '../lib/ui-state';
 
 interface Props {
@@ -28,12 +29,15 @@ function ToggleRow({ label, hint, checked, onChange }: { label: string; hint: st
 }
 
 /**
- * App preferences that are purely about what the UI shows. Lives in the ☰ menu
+ * App preferences (UI ones, plus the global Auto-yes the Keeper reads). Lives in the ☰ menu
  * beside the MCP server modal and follows its shape: a dimmed backdrop, Escape
  * or a click outside closes it, nothing here needs the main process.
  */
 export default function SettingsModal({ onClose }: Props) {
   const [showProviderIcon, setShowProviderIcon] = useUIState('showProviderIcon');
+  // Global Auto-yes lives in the main process (the Keeper reads it), not UI state.
+  const [autoApprove, setAutoApprove] = useState(false);
+  useEffect(() => { void api().getAutoApprove?.().then((v) => setAutoApprove(!!v)); }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -67,6 +71,12 @@ export default function SettingsModal({ onClose }: Props) {
             hint="The Claude / Codex mark before the peer name on every conversation row."
             checked={showProviderIcon}
             onChange={setShowProviderIcon}
+          />
+          <ToggleRow
+            label="Auto-yes to permission prompts"
+            hint="Every chat: “Do you want to proceed?” is answered Yes automatically within ~30 s. Questions the agent asks you still wait."
+            checked={autoApprove}
+            onChange={(v) => { setAutoApprove(v); void api().setAutoApprove?.(v).then((saved) => setAutoApprove(!!saved)); }}
           />
         </div>
       </div>
