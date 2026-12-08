@@ -165,6 +165,13 @@ describe('chat kind: routine-only notify', () => {
     assert.equal(resolveChatKind({ chatKind: 'routine' }, false), 'routine');
   });
 
+  test('a voice chat (spoken on the phone) is not a routine: no notify, casual prompt', () => {
+    assert.ok(!toolDefsFor('voice').some((t) => t.name === 'notify'));
+    const voice = renderBootstrapPrompt(buildRegistry([]), undefined, 'voice');
+    assert.ok(voice.includes('## This is a casual chat — no notifications'), voice);
+    assert.ok(!voice.includes('Telling the user something'));
+  });
+
   test('chatKindFromEnv fails closed', () => {
     assert.equal(chatKindFromEnv({}), 'chat');
     assert.equal(chatKindFromEnv({ PEERSFLOW_CHAT_KIND: 'routine' }), 'routine');

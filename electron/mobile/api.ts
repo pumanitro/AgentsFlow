@@ -413,6 +413,6 @@ export const VOICE_TASK_INLINE = [
   'This task was spoken on the user\'s phone (Peers Flow voice). Work on it end to end without chit-chat:',
   '1. Restate the request in one sentence in the user\'s language.',
   '2. Plan, delegate to the peer that owns the capability when needed, verify the results.',
-  '3. If only the user can decide, write the question with lettered options, call the peersflow notify tool (level "action"), and end your turn.',
+  '3. If only the user can decide, write the question with lettered options, and end your turn (the question stays in this chat; there is no notify tool).',
   '4. Finish with the full write-up, then on its own lines <spoken>…</spoken> (at most 3 sentences, the user\'s language, no paths or URLs) and, only if something is left for the user, <needs>…</needs>.',
 ].join('\n');

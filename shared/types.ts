@@ -97,7 +97,7 @@ export type AddRemoteRequest = RemotePeerSpec & { path: string; displayName?: st
 // What a chat is for. Only a routine's chat may reach the user's bell (notify);
 // a casual chat answers in the chat itself. Missing on rows older than this
 // field: resolveChatKind() treats a row a routine run points at as 'routine'.
-export type ChatKind = 'routine' | 'chat' | 'voice';   // 'voice' = a task spoken on the phone (mobile gateway); may notify like a routine
+export type ChatKind = 'routine' | 'chat' | 'voice';   // 'voice' = a task spoken on the phone (mobile gateway); cannot notify — only routines can
 
 // test
 export interface Conversation {

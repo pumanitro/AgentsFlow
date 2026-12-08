@@ -384,11 +384,11 @@ export function chatKindFromEnv(env: NodeJS.ProcessEnv): ChatKind {
   return v === 'routine' || v === 'voice' ? v : 'chat';
 }
 
-// Only unattended chats may ring the bell: a routine's, and a voice task spoken
-// on the phone (the user pocketed it and waits for the conclusion). A casual
-// chat has the user reading it already.
+// Only a routine's chat may ring the bell (user rule, 2026-12-08). A voice task
+// spoken on the phone is a casual chat too: the user carries it on in the chat
+// itself, so its questions belong there, not in the bell.
 export function mayNotify(kind: ChatKind): boolean {
-  return kind === 'routine' || kind === 'voice';
+  return kind === 'routine';
 }
 
 export function toolDefsFor(kind: ChatKind): readonly ToolDef[] {
@@ -574,9 +574,7 @@ export function renderBootstrapPrompt(reg: Registry, self?: SelfInfo, kind: Chat
   if (mayNotify(kind)) {
     lines.push('## Telling the user something (notifications)');
     lines.push('');
-    lines.push(kind === 'voice'
-      ? '- This chat is a **voice task** spoken on the user\'s phone, so it may reach the user through the bell (`notify`); the phone shows it and reads it aloud. Casual chats cannot.'
-      : '- This chat was started by a **routine**, so it may reach the user through the bell (`notify`). Casual chats cannot.');
+    lines.push('- This chat was started by a **routine**, so it may reach the user through the bell (`notify`). Casual chats cannot.');
     lines.push(
       `- When the work cannot finish without the user — questions only they can answer, a file they must check, something they must do by hand (send an email, approve, pay) — list the questions and the to-dos as plain text in your chat message, then call \`${qualifiedToolName('notify')}\` with level "action", a short pointer body and any files, then END YOUR TURN. The notification only points the user to this chat; they answer by typing here, so the answers arrive as the user's next chat message — continue from there. Never do the user's to-dos yourself.`,
     );
