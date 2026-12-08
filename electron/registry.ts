@@ -137,7 +137,7 @@ export const TOOL_DEFS = [
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'One line, at most 200 characters, e.g. "Abilitie timesheet is ready — needs you".' },
+        title: { type: 'string', description: 'One line, at most 200 characters, e.g. "Abilitie timesheet is ready to check".' },
         level: { type: 'string', enum: ['warn', 'action'], description: '"action" = the user must do something before the work is finished; "warn" = something went wrong, the user should know.' },
         body: { type: 'string', description: 'A short plain-words pointer: what happened and that the chat needs them, e.g. "3 questions about the October timesheet are in the chat." Not the questions themselves — those go in your chat reply. Plain text, at most 4000 characters.' },
         files: {
@@ -162,7 +162,7 @@ export const TOOL_DEFS = [
     name: 'add_remote_peer',
     title: 'Add a remote peer',
     description:
-      'Track a directory on ANOTHER machine (reached over ssh) as a Peers Flow peer, exactly like the app\'s "Add remote peer" form. Peers Flow first tests the connection (hostname, claude and node versions, whether the directory exists), then saves the peer, connects to the host and waits until it is ready. Sessions there run with bypassPermissions and use THAT machine\'s own Claude login. Only call this when the user asks to add/connect a remote peer. Pass `test_only: true` to just test the connection without saving anything.',
+      'Track a directory on ANOTHER machine (reached over ssh) as a Peers Flow peer, exactly like the app\'s "Add remote peer" form. Peers Flow first tests the connection (hostname, claude and node versions, whether the directory exists), then saves the peer, connects to the host and waits until it is ready. Sessions there run with bypassPermissions and use THAT machine\'s own Claude login. The user must approve every add in a Peers Flow dialog, so only call this when the user explicitly asked in this chat to add/connect that remote peer — never to reach a folder for a delegation (delegate to an existing peer instead). Pass `test_only: true` to just test the connection without saving anything.',
     usage: 'add_remote_peer({ user, host, path, ssh_args?, display_name?, env_file?, claude_bin?, node_bin?, test_only? })',
     inputSchema: {
       type: 'object',
@@ -189,7 +189,7 @@ export const TOOL_DEFS = [
     name: 'add_local_peer',
     title: 'Add a local peer',
     description:
-      'Track a directory on THIS machine as a Peers Flow peer, exactly like the app\'s "Add directory" button. Peers Flow checks that the path is absolute, exists and is a readable directory, then saves the peer (named after the directory, disambiguated like every other card) and shows it in the sidebar at once; its skills and MCP connections are read from the directory as for any peer. A directory that is already tracked is returned as is, never duplicated. Only call this when the user asks to add/track a local directory as a peer. Pass `test_only: true` to just check the path without saving anything.',
+      'Track a directory on THIS machine as a Peers Flow peer, exactly like the app\'s "Add directory" button. Peers Flow checks that the path is absolute, exists and is a readable directory, then saves the peer (named after the directory, disambiguated like every other card) and shows it in the sidebar at once; its skills and MCP connections are read from the directory as for any peer. A directory that is already tracked is returned as is, never duplicated. The user must approve every add in a Peers Flow dialog, so only call this when the user explicitly asked in this chat to add/track that directory as a peer. Pass `test_only: true` to just check the path without saving anything.',
     usage: 'add_local_peer({ path, display_name?, test_only? })',
     inputSchema: {
       type: 'object',
@@ -627,7 +627,7 @@ export function renderBootstrapPrompt(reg: Registry, self?: SelfInfo, kind: Chat
   );
   lines.push("- Prefer delegating over reaching into another peer's files directly.");
   lines.push(
-    `- When the user asks to connect or add a directory on another machine, call \`${qualifiedToolName('add_remote_peer')}\` (user, host, absolute path, ssh options). It tests the connection first and returns the new peer's name to delegate to.`,
+    `- When the user asks to connect or add a directory on another machine, call \`${qualifiedToolName('add_remote_peer')}\` (user, host, absolute path, ssh options). It tests the connection first and returns the new peer's name to delegate to. Never add a peer the user did not ask for — every add needs the user's click in a dialog, and a refusal is final.`,
   );
   lines.push(
     `- When the user asks to add or track a directory on this machine as a peer, call \`${qualifiedToolName('add_local_peer')}\` (absolute path). It returns the new peer's name to delegate to. \`${qualifiedToolName('remove_peer')}\` untracks a peer (never deletes files); call it only when the user explicitly asks.`,

@@ -54,6 +54,16 @@ fs.writeFileSync(path.join(stubDir, 'SKILL.md'), [
   '',
 ].join('\n'));
 
+// Second scratch peer "Atlas" with one project skill, for the agent picker / skills strip.
+const atlasSkill = path.join(C.PF_ATLAS_PEER, '.claude', 'skills', 'echo-skill');
+fs.mkdirSync(atlasSkill, { recursive: true });
+fs.writeFileSync(path.join(C.PF_ATLAS_PEER, 'CLAUDE.md'), claudeMd);
+fs.writeFileSync(path.join(atlasSkill, 'SKILL.md'), [
+  '---', 'name: echo-skill', 'description: Replies with one word', '---', '',
+  'Reply with the single word ECHO and stop.', '',
+].join('\n'));
+const atlas = { id: C.ATLAS_PEER_ID, path: C.PF_ATLAS_PEER, displayName: 'Atlas', addedAt: new Date().toISOString(), customName: 'Atlas' };
+
 fs.mkdirSync(C.PF_USERDATA, { recursive: true });
 const storePath = path.join(C.PF_USERDATA, 'store.json');
 const peer = {
@@ -70,7 +80,7 @@ if (fs.existsSync(storePath)) {
 }
 if (!store || typeof store !== 'object') {
   store = {
-    directories: [peer],
+    directories: [peer, atlas],
     conversations: [],
     dividers: [],
     todos: [],
@@ -86,6 +96,7 @@ if (!store || typeof store !== 'object') {
   const existing = store.directories.find((d) => d && d.id === C.PEER_ID);
   if (existing) { existing.path = C.PF_SCRATCH_PEER; existing.displayName = 'LISA'; existing.customName = 'LISA'; }
   else store.directories.push(peer);
+  if (!store.directories.some((d) => d && d.id === C.ATLAS_PEER_ID)) store.directories.push(atlas);
   // Never let an account sneak in.
   store.accounts = [];
   store.activeAccountId = null;

@@ -18,7 +18,10 @@ export AVD=peersflow_api34
 export SERIAL=emulator-5600
 export APK="$PF_REPO/android/app/build/outputs/apk/debug/app-debug.apk"
 export PKG=com.peersflow.mobile
-export EVIDENCE=/Users/iij/.claude/plan-and-execute/AgentsFlow-mobile-app/evidence
+export EVIDENCE=${EVIDENCE:-/Users/iij/.claude/plan-and-execute/AgentsFlow-mobile-app/evidence}
+export PF_DIST_ROOT=${PF_DIST_ROOT:-$PF_REPO/dist}
+export PF_ATLAS_PEER="$PF_TMP/pf-scratch-atlas"
+export ATLAS_TRANSCRIPTS="$HOME/.claude/projects/$(printf '%s' "$PF_ATLAS_PEER" | sed 's/[^a-zA-Z0-9]/-/g')"
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
 # Claude Code stores transcripts under ~/.claude/projects/<cwd with every non-alphanumeric char -> '-'>
 # (electron/transcript-path.ts mungeCwd). Computed, not hardcoded.

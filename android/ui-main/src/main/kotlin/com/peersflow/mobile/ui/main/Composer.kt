@@ -1,6 +1,23 @@
 package com.peersflow.mobile.ui.main
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -27,11 +44,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -67,10 +93,36 @@ internal class ComposerActions(
     val onStop: () -> Unit,
     val onDone: () -> Unit,
     val onReopen: () -> Unit,
+    val onAddImages: (List<ComposerImage>) -> Unit = {},
+    val onRemoveImage: (String) -> Unit = {},
+    val onImageError: (String) -> Unit = {},
 )
 
+/**
+ * The bottom bar: one rounded box holding the text (full width) and, under it, the tool row —
+ * photo buttons or [leadingTools] on the left, [info] and the mic / send slot on the right.
+ */
 @Composable
-internal fun Composer(state: ChatUiState, actions: ComposerActions, focus: FocusRequester, modifier: Modifier = Modifier) {
+internal fun Composer(
+    state: ChatUiState,
+    actions: ComposerActions,
+    focus: FocusRequester,
+    modifier: Modifier = Modifier,
+    showPhoto: Boolean = true,
+    placeholder: String? = null,
+    leadingTools: (@Composable RowScope.() -> Unit)? = null,
+    info: (@Composable () -> Unit)? = null,
+) {
+    // Text set from outside (dictation) puts the cursor at the end; typing keeps it where it is.
+    var field by remember { mutableStateOf(TextFieldValue(state.composer, TextRange(state.composer.length))) }
+    var seen by remember { mutableStateOf(state.composer) }
+    if (seen != state.composer) {
+        seen = state.composer
+        if (field.text != state.composer) field = TextFieldValue(state.composer, TextRange(state.composer.length))
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val boxShape = RoundedCornerShape(20.dp)
     Column(modifier.fillMaxWidth().background(UiColors.bg).navigationBarsPadding().imePadding()) {
         if (state.greyed) {
             Text(
@@ -83,40 +135,160 @@ internal fun Composer(state: ChatUiState, actions: ComposerActions, focus: Focus
             )
         }
         RecordingLine(state.recording, actions)
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.Bottom,
+        AttachmentStrip(state.attachments, actions.onRemoveImage)
+        val canSend = state.composer.isNotBlank() || state.attachments.isNotEmpty()
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                .background(UiColors.surface, boxShape)
+                .border(if (focused) 2.dp else 1.5.dp, if (focused) UiColors.primary else UiColors.outline, boxShape)
+                .testTag("chat_composer_box"),
         ) {
-            // One field: the text gets the whole width; mic (empty) or send (text) sits inside it.
-            val canSend = state.composer.isNotBlank()
-            OutlinedTextField(
-                value = state.composer,
-                onValueChange = actions.onText,
-                placeholder = { Text(stringResource(R.string.chat_placeholder), color = UiColors.subtle) },
+            BasicTextField(
+                value = field,
+                onValueChange = { v -> field = v; if (v.text != state.composer) actions.onText(v.text) },
                 maxLines = 8,
-                modifier = Modifier.weight(1f).focusRequester(focus).testTag("chat_composer"),
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-                trailingIcon = {
-                    if (canSend) {
-                        IconButton(
-                            onClick = actions.onSend,
-                            modifier = Modifier.size(48.dp).testTag("chat_send"),
-                            colors = IconButtonDefaults.iconButtonColors(contentColor = UiColors.primary),
-                        ) { Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.chat_send)) }
-                    } else {
-                        MicButton(state.recording, actions)
+                textStyle = TextStyle(color = UiColors.onBg, fontSize = 16.sp, lineHeight = 22.sp),
+                cursorBrush = SolidColor(UiColors.primary),
+                interactionSource = interaction,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).focusRequester(focus).testTag("chat_composer"),
+                decorationBox = { inner ->
+                    Box(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
+                        if (field.text.isEmpty()) {
+                            Text(placeholder ?: stringResource(R.string.chat_placeholder), color = UiColors.subtle, fontSize = 16.sp, lineHeight = 22.sp)
+                        }
+                        inner()
                     }
                 },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = UiColors.onBg,
-                    unfocusedTextColor = UiColors.onBg,
-                    focusedBorderColor = UiColors.primary,
-                    unfocusedBorderColor = UiColors.outline,
-                    cursorColor = UiColors.primary,
-                    focusedContainerColor = UiColors.surface,
-                    unfocusedContainerColor = UiColors.surface,
-                ),
             )
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (showPhoto) {
+                    CameraButton(state.attachments.size, actions)
+                    PhotoButton(state.attachments.size, actions)
+                }
+                // The chips take all the free width (scrolling sideways if ever too wide); without them a spacer does.
+                if (leadingTools != null) {
+                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) { leadingTools() }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                info?.invoke()
+                Spacer(Modifier.width(8.dp))
+                if (canSend) {
+                    SendButton(actions.onSend)
+                } else {
+                    MicButton(state.recording, actions)
+                }
+            }
+        }
+    }
+}
+
+/** Filled orange circle with a dark arrow: the one strong accent in the box. */
+@Composable
+private fun SendButton(onSend: () -> Unit) {
+    val label = stringResource(R.string.chat_send)
+    IconButton(onClick = onSend, modifier = Modifier.size(48.dp).testTag("chat_send")) {
+        Box(Modifier.size(40.dp).background(UiColors.primary, CircleShape), contentAlignment = Alignment.Center) {
+            Icon(Icons.AutoMirrored.Filled.Send, label, tint = UiColors.bg, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+/** Takes a photo with the camera app; the shot is downscaled off the main thread like a picked one. */
+@Composable
+private fun CameraButton(count: Int, actions: ComposerActions) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<android.net.Uri?>(null) }
+    val shoot = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val uri = pending ?: return@rememberLauncherForActivityResult
+        pending = null
+        if (!ok) return@rememberLauncherForActivityResult
+        scope.launch {
+            val img = withContext(Dispatchers.Default) { runCatching { PhotoEncoder.encode(context, uri) }.getOrNull() }
+            if (img == null) actions.onImageError("Could not read the photo") else actions.onAddImages(listOf(img))
+            runCatching { context.contentResolver.delete(uri, null, null) }
+        }
+    }
+    fun launchCamera() {
+        val dir = java.io.File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = java.io.File(dir, "shot-${System.currentTimeMillis()}.jpg")
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".photos", file)
+        pending = uri
+        runCatching { shoot.launch(uri) }.onFailure { pending = null; actions.onImageError("No camera app found") }
+    }
+    // The app declares CAMERA (pairing QR scan), so Android requires it granted before the camera intent.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCamera() else actions.onImageError("Camera permission is off")
+    }
+    IconButton(
+        onClick = {
+            val has = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (has) launchCamera() else ask.launch(android.Manifest.permission.CAMERA)
+        },
+        enabled = count < MAX_COMPOSER_IMAGES,
+        modifier = Modifier.size(48.dp).testTag("chat_camera"),
+        colors = IconButtonDefaults.iconButtonColors(contentColor = UiColors.onBg, disabledContentColor = UiColors.subtle),
+    ) { Icon(Icons.Filled.PhotoCamera, stringResource(R.string.chat_take_photo)) }
+}
+
+/** Opens the system photo picker; picked photos are downscaled off the main thread. */
+@Composable
+private fun PhotoButton(count: Int, actions: ComposerActions) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // The picker caps at the per-message max; the view model trims to what is still free.
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_COMPOSER_IMAGES)) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val picked = withContext(Dispatchers.Default) {
+                uris.mapNotNull { u -> runCatching { PhotoEncoder.encode(context, u) }.getOrNull() }
+            }
+            if (picked.size < uris.size) actions.onImageError("Could not read ${uris.size - picked.size} photo(s)")
+            if (picked.isNotEmpty()) actions.onAddImages(picked)
+        }
+    }
+    IconButton(
+        onClick = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        enabled = count < MAX_COMPOSER_IMAGES,
+        modifier = Modifier.size(48.dp).testTag("chat_attach"),
+        colors = IconButtonDefaults.iconButtonColors(contentColor = UiColors.onBg, disabledContentColor = UiColors.subtle),
+    ) { Icon(Icons.Filled.AddPhotoAlternate, stringResource(R.string.chat_attach_photo)) }
+}
+
+/** Thumbnails of the photos that will go with the next message; ✕ drops one. */
+@Composable
+private fun AttachmentStrip(images: List<ComposerImage>, onRemove: (String) -> Unit) {
+    if (images.isEmpty()) return
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        images.forEach { img ->
+            Box(Modifier.size(72.dp).testTag("chat_attachment")) {
+                val shape = RoundedCornerShape(10.dp)
+                val bmp = img.preview
+                if (bmp != null) {
+                    Image(bmp, null, contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(72.dp).clip(shape).border(1.5.dp, UiColors.outline, shape))
+                } else {
+                    Box(Modifier.size(72.dp).background(UiColors.surfaceVariant, shape).border(1.5.dp, UiColors.outline, shape))
+                }
+                val removeLabel = stringResource(R.string.chat_remove_photo)
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(2.dp).size(24.dp)
+                        .background(UiColors.bg, CircleShape).border(1.dp, UiColors.outline, CircleShape)
+                        .semantics { contentDescription = removeLabel }
+                        .pointerInput(img.id) { detectTapGestures(onTap = { onRemove(img.id) }) },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Filled.Close, null, tint = UiColors.onBg, modifier = Modifier.size(16.dp)) }
+            }
         }
     }
 }
@@ -206,5 +378,16 @@ private fun ComposerConfirmPreview() = UiMainTheme {
         PreviewData.chatState.copy(recording = RecordingState.Confirm("check the build and push", 2)),
         PreviewData.noActions,
         FocusRequester(),
+    )
+}
+
+@Preview(widthDp = 360)
+@Composable
+private fun ComposerTypingPreview() = UiMainTheme {
+    Composer(
+        PreviewData.chatState.copy(composer = "Blue, and push when green"),
+        PreviewData.noActions,
+        FocusRequester(),
+        info = { Text("Model: Opus", color = UiColors.muted, fontSize = 12.sp) },
     )
 }

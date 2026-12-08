@@ -98,6 +98,18 @@ class OkHttpApiClientTest {
     }
 
     @Test
+    fun setModelPostsTheAliasAsJson() = runBlocking {
+        server.enqueue(json(200, """{"ok":true}"""))
+        server.enqueue(json(409, """{"error":"the chat is not running","code":"conflict"}"""))
+        assertEquals(ApiResult.Ok(Unit), api.setModel("c1", "sonnet"))
+        assertEquals(ApiResult.Err("conflict", "the chat is not running", 409), api.setModel("c1", ""))
+        val a = server.takeRequest()
+        assertEquals("POST /api/v1/conversations/c1/model", "${a.method} ${a.path}")
+        assertEquals("""{"model":"sonnet"}""", a.body.readUtf8())
+        assertEquals("""{"model":""}""", server.takeRequest().body.readUtf8())
+    }
+
+    @Test
     fun noSessionMeansUnauthorizedWithoutARequest() = runBlocking {
         store.clear()
         assertEquals(ApiResult.Err("unauthorized", "not paired", 0), api.peers())
@@ -167,5 +179,36 @@ class OkHttpApiClientTest {
         assertEquals("mac.tail1234.ts.net" to 443, Reachability.hostPort("https://mac.tail1234.ts.net/"))
         assertEquals("mac" to 80, Reachability.hostPort("http://mac"))
         assertEquals(false, Reachability.tcpOpen("127.0.0.1", TestData.closedPort(), 500))
+    }
+
+    @Test
+    fun modelsAndSkillsUseTheirPathsBearerAndDecode() = runBlocking {
+        server.enqueue(json(200, """{"models":[{"id":"","label":"Default"},{"id":"opus","label":"Opus"}]}"""))
+        server.enqueue(json(200, """{"skills":[{"name":"voice-task","invocation":"/voice-task","description":"d","kind":"skill","scope":"project","extra":1}]}"""))
+
+        val models = api.models()
+        val skills = api.skills("p 1")
+
+        assertEquals(ApiResult.Ok(listOf(com.peersflow.mobile.wire.ModelOption("", "Default"), com.peersflow.mobile.wire.ModelOption("opus", "Opus"))), models)
+        assertEquals(ApiResult.Ok(listOf(com.peersflow.mobile.wire.SkillSummary("voice-task", "/voice-task", "d", "skill", "project"))), skills)
+        val r1 = server.takeRequest()
+        assertEquals("GET", r1.method)
+        assertEquals("/api/v1/models", r1.path)
+        assertEquals("Bearer ${TestData.TOKEN}", r1.getHeader("Authorization"))
+        val r2 = server.takeRequest()
+        assertEquals("/api/v1/peers/p%201/skills", r2.path)
+        assertEquals("Bearer ${TestData.TOKEN}", r2.getHeader("Authorization"))
+    }
+
+    @Test
+    fun olderMacAnswers404ForModelsAndSkills() = runBlocking {
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+
+        val m = api.models()
+        val s = api.skills("p1")
+
+        assertTrue(m is ApiResult.Err && !m.transport && m.status == 404)
+        assertTrue(s is ApiResult.Err && !s.transport && s.status == 404)
     }
 }

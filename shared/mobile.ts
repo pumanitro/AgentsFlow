@@ -17,16 +17,17 @@ export interface PeerSummary { id: string; name: string; path: string; remote: b
 export interface ConversationSummary {
   id: string; peerId: string; peerName: string; title: string;
   detail: string;                 // live one-liner (job detail / question / 'completed')
-  state: MobileConvState; rawState: string; needsYou: boolean;
+  state: MobileConvState; rawState: string;
   pinned: boolean; provider: MobileProvider; chatKind: ChatKind;
   createdAt: string; unpinnedAt?: string; updatedAt: string;
   delegatedBy?: string; hasSession: boolean; host?: string;
+  model?: string;                 // alias the chat was started with (`claude --model`); absent = the CLI default
 }
 
-export interface NeedsYouQuestion { id: string; question: string; options: { label: string; description?: string }[] }
+export interface JobQuestion { id: string; question: string; options: { label: string; description?: string }[] }
 export interface JobSlice {
   state: MobileConvState; rawState: string; detail: string; tempo?: string;
-  needs?: string; suggestedReply?: string; questions: NeedsYouQuestion[];
+  needs?: string; suggestedReply?: string; questions: JobQuestion[];
   inFlight: { tasks: number; queued: number; kinds: string[] };
   updatedAt?: string;
   timeline: { at: string; state: string; detail: string }[];   // newest last, ≤ 20
@@ -44,8 +45,7 @@ export interface MessagesPage { entries: MessageEntry[]; hasMore: boolean; curso
 // cursor = byte offset of the oldest entry returned (pass as ?before=); end = byte offset after the last complete line.
 
 export interface OutcomeItem  { seq: number; kind: 'outcome';   conversationId: string; title: string; peerName: string; at: string; spoken: string; needs?: string; messageId: string }
-export interface NeedsYouItem { seq: number; kind: 'needs-you'; conversationId: string; title: string; peerName: string; at: string; questions: NeedsYouQuestion[]; needs?: string; suggestedReply?: string }
-export type FeedItem = OutcomeItem | NeedsYouItem;
+export type FeedItem = OutcomeItem;
 
 export interface ServerHealth {
   ok: true; hostname: string; appVersion: string; cliVersion: string; uptimeSec: number; now: string;
@@ -75,6 +75,17 @@ export interface SpawnConversationResponse { conversationId: string; duplicate?:
 export interface VocabularyResponse { words: string[]; updatedAt: string }
 export interface MobileNotification { id: string; level: 'warn' | 'action'; title: string; body?: string; createdAt: string; conversationId?: string; peerName?: string }
 
+// ---- model + skill pickers (phone composer) ----
+export interface ModelOption { id: string; label: string }             // id '' = the CLI default model
+export interface ModelsResponse { models: ModelOption[] }
+export interface SkillSummary { name: string; invocation: string; description: string; kind: 'command' | 'skill'; scope: 'project' | 'user' }
+export interface SkillsResponse { skills: SkillSummary[] }
+// The Claude aliases a phone chat may start on: the same five the desktop composer offers (renderer/lib/models.ts CLAUDE_MODELS).
+export const MOBILE_CLAUDE_MODELS: ModelOption[] = [
+  { id: '', label: 'Default' }, { id: 'fable', label: 'Fable' }, { id: 'opus', label: 'Opus' },
+  { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' },
+];
+
 export type ApiErrorCode = 'bad_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'rate_limited' | 'paused' | 'unavailable';
 export interface ApiError { error: string; code: ApiErrorCode }
 // HTTP: 400 bad_request · 401 unauthorized · 403 forbidden · 404 not_found · 409 conflict · 429 rate_limited · 503 paused|unavailable
@@ -91,7 +102,7 @@ export type ServerEvent =
   | { type: 'conversation.updated'; summary: ConversationSummary }
   | { type: 'conversation.detail'; detail: ConversationDetail }              // subscribed ids only, on change
   | { type: 'messages.appended'; conversationId: string; entries: MessageEntry[]; end: number }
-  | { type: 'feed'; item: FeedItem }                                         // outcomes + needs-you, also replayed after hello
+  | { type: 'feed'; item: FeedItem }                                         // outcomes, also replayed after hello
   | { type: 'notification.added'; notification: MobileNotification }
   | { type: 'server.health'; health: ServerHealth }
   | { type: 'pong'; serverTime: string }

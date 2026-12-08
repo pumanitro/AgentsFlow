@@ -26,7 +26,6 @@ export function toSummary(conv: Conversation, dirs: TrackedDirectory[], row: Cla
     detail: liveDetail || conv.description || '',
     state,
     rawState,
-    needsYou: state === 'blocked',
     pinned: !!conv.pinned,
     provider: conv.provider === 'codex' ? 'codex' : 'claude',
     chatKind: conv.chatKind ?? 'chat',
@@ -37,6 +36,7 @@ export function toSummary(conv: Conversation, dirs: TrackedDirectory[], row: Cla
   if (conv.unpinnedAt) summary.unpinnedAt = conv.unpinnedAt;
   if (conv.delegatedByConversationId) summary.delegatedBy = conv.delegatedByConversationId;
   if (conv.host) summary.host = conv.host;
+  if (typeof conv.model === 'string' && conv.model) summary.model = conv.model;
   return summary;
 }
 
@@ -67,7 +67,6 @@ export function orderSummaries(list: ConversationSummary[], pinnedOrder: PinnedI
 export function filterSummaries(list: ConversationSummary[], filter: string | null, peerId: string | null): ConversationSummary[] {
   let out = list;
   switch (filter) {
-    case 'needs': out = out.filter((s) => s.needsYou); break;
     case 'working': out = out.filter((s) => s.state === 'working' || s.state === 'starting'); break;
     case 'done': out = out.filter((s) => s.state === 'done' || s.state === 'failed' || !s.pinned); break;
     default: break;

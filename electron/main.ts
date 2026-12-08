@@ -13,6 +13,8 @@ import serve from 'electron-serve';
 import { getLogFilePath, getStallStats, installCrashLogging, notePowerResume, notePowerSuspend, registerHealthProbe } from './logger';
 import * as perf from './perf';
 import * as sysmon from './sysmon';
+import * as rendererPerf from './renderer-perf';
+import { PERF_IPC } from '../shared/chat-open';
 import { revealInFinder } from './finder-reveal';
 import { buildPerfReport, reportBasename, serializeReportData } from './perf-report';
 
@@ -151,6 +153,7 @@ import { deleteAttachmentFiles, pastedImagesRoot, prunePastedImages, sweepOrphan
 import { noteDirForPath, sweepNoteDir, sweepNoteImages } from './note-images';
 import { disableLeftArrowAgents } from './attach-guard';
 import { startMobileGateway } from './mobile/index';
+import { modelArg, modelCommandLanded, switchSessionModel } from './mobile/model-switch';
 import { emitConversationsChanged, emitNotificationsChanged, mobileBus } from './mobile/bus';
 import { execFile as mobileExec } from './mobile/exec';
 import { registerMobileIpc } from './mobile/ipc';
@@ -341,8 +344,23 @@ const healthProbe = () => ({
   ...sysmon.mainThreadStats(),
   convs: store.getConversations().length,
   bridgeOk: bridgeHealthSnapshot().healthy,
+  // Renderer memory by window: the app page vs the DevTools window (1.6 GB after
+  // a day open, 2026-11-19), plus the page's own JS heap as the preload reports it.
+  ...rendererPerf.rendererMemStats(appMetricsSafe(), rendererPids()),
+  ...rendererPerf.rendererHeapStats(),
 });
 registerHealthProbe(healthProbe);
+function appMetricsSafe(): Electron.ProcessMetric[] {
+  try { return app.isReady() ? app.getAppMetrics() : []; } catch { return []; }
+}
+function rendererPids(): rendererPerf.RendererPids {
+  try {
+    const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+    if (!wc || wc.isDestroyed()) return {};
+    const dt = wc.devToolsWebContents;
+    return { page: wc.getOSProcessId(), devtools: dt && !dt.isDestroyed() ? dt.getOSProcessId() : null };
+  } catch { return {}; }
+}
 
 // Names a `claude` process for the Performance panel's per-agent CPU table.
 // Spawned chats carry their conversation id in the --mcp-config path and their
@@ -487,7 +505,10 @@ function createWindow() {
 
   if (isDev) {
     win.loadURL('http://localhost:3030');
-    win.webContents.openDevTools({ mode: 'detach' });
+    // DevTools no longer opens with every dev launch: left open for a day its
+    // window grew to ~1.5 GB and its inspector slows the page (2026-11-19).
+    // `PEERSFLOW_DEVTOOLS=1 npm run dev` opens it; Alt+Cmd+I toggles it any time.
+    if (process.env.PEERSFLOW_DEVTOOLS === '1') win.webContents.openDevTools({ mode: 'detach' });
   } else {
     loadURL!(win);
   }
@@ -793,6 +814,23 @@ function startMobile(): void {
     sendToSession: (o) => pty.sendToSession({ ...o, attachId: o.attachId || o.sessionId.slice(0, 8) }),
     stopAgent: (short, host) => cliStop(short, host),
     setPinned: (id, pinned) => { store.updateConversation(id, { pinned }); broadcastConversations(); broadcastPinnedOrder(); },
+    setModel: async (conv, alias) => {
+      // Confirmed from the transcript: `/model` must have RUN, not just been typed (a cold session runs it late).
+      const file = findTranscript(projectsRoot(), conv.worktreePath ?? conv.directoryPath, conv.sessionId);
+      const from = file ? fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0 : 0;
+      const send = (text: string) => pty.sendToSession({
+        sessionId: conv.sessionId, attachId: conv.daemonShort || conv.sessionId.slice(0, 8), text,
+        verify: file ? () => modelCommandLanded(file, from, modelArg(alias)) : undefined,
+      });
+      const r = await switchSessionModel({ alias, send, settingsPath: path.join(os.homedir(), '.claude', 'settings.json'), log: (m, d) => console.log(`[agentsflow][mobile] ${m}`, d ?? {}) });
+      void r.restore;
+      store.updateConversation(conv.id, { model: alias || undefined }); broadcastConversations();
+    },
+    // Slash commands + skills of one peer for the phone's composer: the list the desktop "/" menu shows.
+    listSkills: async (dir) => {
+      if (dir.remote) return remoteHosts ? remoteHosts.skills(hostKeyOf(dir.remote), dir.path) : [];
+      return Array.from(localSlashCommands(dir.path).values()).sort((a, b) => a.name.localeCompare(b.name));
+    },
     spawn: (req) => spawnConversation({
       dir: req.dir, prompt: req.prompt, title: req.title, model: req.model, chatKind: req.chatKind,
       pinned: true, peerAware: true,
@@ -919,6 +957,49 @@ ipcMain.handle('dirs:remove', (_e, id: string) => {
 });
 
 /**
+ * Agents may only ADD a peer with the user's click. The tool descriptions already
+ * said "only when the user asks", and an agent still re-added a removed remote
+ * peer on its own (2026-10-27), so main asks in a native dialog and an
+ * unanswered prompt counts as "no". Deliberately not a setting an agent can flip.
+ */
+const PEER_ADD_APPROVAL_MS = 120_000;
+async function approvePeerAdd(what: string, rootConversationId: string): Promise<boolean> {
+  const conv = rootConversationId ? store.getConversation(rootConversationId) : null;
+  const asker = conv ? `${conv.title || 'Untitled chat'} (in ${conv.directoryPath})` : 'An agent';
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), PEER_ADD_APPROVAL_MS);
+  try {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    const opts: Electron.MessageBoxOptions = {
+      type: 'question',
+      buttons: ["Don't add", 'Add peer'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: 'An agent wants to add a peer',
+      message: `An AI chat wants to add a new peer:\n${what}`,
+      detail: `Asked by: ${asker}\n\nOnly allow this if you asked for it. It is refused automatically in ${PEER_ADD_APPROVAL_MS / 1000} s.`,
+      signal: abort.signal,
+    };
+    const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts);
+    const approved = response === 1 && !abort.signal.aborted;
+    console.log('[agentsflow] peer add over MCP', { what, rootConversationId, approved });
+    return approved;
+  } catch (err) {
+    console.warn('[agentsflow] peer add approval failed; refusing', err);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const PEER_ADD_REFUSED = {
+  status: 'failure',
+  refused: true,
+  error: 'The user did not approve adding this peer. Do not retry and do not add it another way; ask the user in chat whether they want it.',
+};
+
+/**
  * `connect_session` (MCP): ask before a chat opens an existing session as a row
  * — the opened chat can write in that folder. Same rules as approvePeerAdd:
  * default/cancel refuse, unanswered in 120 s = no.
@@ -1022,6 +1103,11 @@ async function handleConnectSession(req: ConnectSessionRequest): Promise<Record<
  * chat reads store.json, so the store is written through before answering.
  */
 async function handleAddLocalPeer(req: AddLocalPeerRequest): Promise<Record<string, unknown>> {
+  if (!req.testOnly) {
+    const check = addLocalPeerEnvelope({ path: req.path, displayName: req.displayName, testOnly: true }, localPeersDeps);
+    if (check.envelope.status !== 'success') return check.envelope;
+    if (!(await approvePeerAdd(`${req.path} (this Mac)`, req.rootConversationId))) return PEER_ADD_REFUSED;
+  }
   const { envelope, changed, relinked } = addLocalPeerEnvelope(
     { path: req.path, displayName: req.displayName, testOnly: req.testOnly },
     localPeersDeps,
@@ -1142,6 +1228,7 @@ async function handleAddRemotePeer(req: AddRemotePeerRequest): Promise<Record<st
     return { status: 'failure', stage: 'test connection', error: `Directory does not exist on ${probe.hostname ?? req.host}: ${req.path}`, probe };
   }
   if (req.testOnly) return { status: 'success', testOnly: true, probe };
+  if (!(await approvePeerAdd(`${req.user}@${req.host}:${req.path}`, req.rootConversationId))) return { ...PEER_ADD_REFUSED, probe };
 
   const added = await addRemoteDirectory(form);
   if (!added.ok) return { status: 'failure', stage: 'add', error: added.error, probe };
@@ -1190,6 +1277,11 @@ ipcMain.handle('usage:get', (_e, force?: boolean) => activeUsage(Boolean(force))
 // so the monitor's own polling never shows up in the slow-op table it renders.
 rawIpcHandle('perf:snapshot', () => sysmon.getPerfSnapshot());
 rawIpcHandle('perf:history', () => sysmon.getPerfHistory());
+// One-way reports from the renderer (shared/chat-open.ts): chat-open timings,
+// the page's JS heap, and UI-thread tasks long enough to be felt.
+ipcMain.on(PERF_IPC.chatOpen, (_e, raw) => { rendererPerf.noteChatOpen(raw, (id) => resolvePeerForArgs([id])); });
+ipcMain.on(PERF_IPC.rendererHeap, (_e, raw) => { rendererPerf.noteRendererHeap(raw); });
+ipcMain.on(PERF_IPC.rendererStall, (_e, raw) => { rendererPerf.noteRendererStall(raw); });
 
 // Freeze the Performance view into files on disk, so a Claude Code session can
 // be spawned with the numbers already in hand instead of being told "it's slow".
@@ -2168,6 +2260,7 @@ async function spawnConversation(opts: {
   store.addConversation(optimistic, opts.afterConversationId ? { afterConversationId: opts.afterConversationId } : undefined);
   broadcastConversations();
   broadcastPinnedOrder();
+
   // A chat started from a typed prompt gets a 1–4 word Haiku title, once.
   // Delegations and routines pass their own title and are left alone.
   if (opts.title === undefined && !opts.delegatedByConversationId && optimistic.chatKind !== 'routine') {
@@ -3584,7 +3677,10 @@ function readClaudeScope(claudeDir: string, scope: 'project' | 'user'): SlashCom
     /* no skills dir */
   }
   for (const ent of skillEntries) {
-    if (!ent.isDirectory()) continue;
+    // Symlinked skill folders (e.g. ~/.claude/skills/x -> ~/Desktop/ai-advantage/x)
+    // are Dirents of type symlink, not directory; the SKILL.md check below
+    // follows the link and filters out dangling ones.
+    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
     const skillFile = path.join(skillsDir, ent.name, 'SKILL.md');
     if (!fs.existsSync(skillFile)) continue;
     out.push({

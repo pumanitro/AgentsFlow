@@ -21,6 +21,22 @@ class ScriptedApiClient(val base: FakeApiClient = FakeApiClient()) : ApiClient b
     /** ("reply" | "answer" | "spawn", clientId, text) in call order. */
     val calls = mutableListOf<Triple<String, String, String>>()
     val spawnRequests = mutableListOf<SpawnConversationRequest>()
+    val modelsScript = ArrayDeque<ApiResult<List<com.peersflow.mobile.wire.ModelOption>>>()
+    val skillsScript = ArrayDeque<ApiResult<List<com.peersflow.mobile.wire.SkillSummary>>>()
+    var modelsCalls = 0
+    /** Peer ids skills() was asked for, in call order. */
+    val skillsCalls = mutableListOf<String>()
+
+    /** Scripted answer if any, else the base fake's list. */
+    override suspend fun models(): ApiResult<List<com.peersflow.mobile.wire.ModelOption>> {
+        modelsCalls++
+        return modelsScript.removeFirstOrNull() ?: base.models()
+    }
+
+    override suspend fun skills(peerId: String): ApiResult<List<com.peersflow.mobile.wire.SkillSummary>> {
+        skillsCalls += peerId
+        return skillsScript.removeFirstOrNull() ?: base.skills(peerId)
+    }
 
     override suspend fun reply(id: String, req: ReplyRequest): ApiResult<ReplyResponse> {
         calls += Triple("reply", req.clientId, req.text)

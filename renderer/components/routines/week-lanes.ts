@@ -64,7 +64,7 @@ export function slotTime(slotAt: string): string {
 }
 
 const STATUS_WORD: Partial<Record<MarkStatus, string>> = {
-  running: 'running', attention: 'needs you', failed: 'failed', missed: 'missed',
+  running: 'running', attention: 'attention', failed: 'failed', missed: 'missed',
 };
 
 /** The short word a card adds after its time; nothing for the obvious states. */

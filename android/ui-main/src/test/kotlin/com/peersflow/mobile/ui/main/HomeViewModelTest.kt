@@ -40,28 +40,27 @@ class HomeViewModelTest {
         flush: MutableStateFlow<FlushReport?> = MutableStateFlow(null),
     ): HomeViewModel = HomeViewModel(repo, status, InMemoryOutbox(), InMemoryOutcomesRepository(), flush).also { advanceUntilIdle() }
 
-    @Test fun needsFilterShowsOnlyNeedsYouRowsAndCountsMatch() = runTest(dispatcher) {
+    @Test fun workingFilterShowsWorkingAndStartingRowsAndCountsHaveThreeKeys() = runTest(dispatcher) {
         val repo = InMemoryConversationRepository(
             listOf(peer("p1"), peer("p2")),
             listOf(
-                conv("a", needsYou = true, state = "blocked"),
+                conv("a", state = "blocked"),
                 conv("b", state = "working"),
-                conv("c", peerId = "p2", needsYou = true),
+                conv("c", peerId = "p2"),
                 conv("d", state = "done"),
                 conv("e", pinned = false),
                 conv("f", state = "starting"),
             ),
         )
         val vm = vm(repo)
-        vm.setFilter(HomeFilter.NEEDS)
+        vm.setFilter(HomeFilter.WORKING)
         advanceUntilIdle()
         val s = vm.state.value
-        assertEquals(HomeFilter.NEEDS, s.filter)
+        assertEquals(HomeFilter.WORKING, s.filter)
         val ids = s.sections.flatMap { sec -> sec.rows.map { it.summary.id } }
-        assertEquals(listOf("a", "c"), ids)
-        assertTrue(s.sections.flatMap { it.rows }.all { it.summary.needsYou })
-        assertEquals(listOf("p1", "p2"), s.sections.map { it.peer.id })
-        assertEquals(mapOf(HomeFilter.ALL to 6, HomeFilter.NEEDS to 2, HomeFilter.WORKING to 2, HomeFilter.DONE to 2), s.counts)
+        assertEquals(listOf("b", "f"), ids)
+        assertEquals(setOf(HomeFilter.ALL, HomeFilter.WORKING, HomeFilter.DONE), s.counts.keys)
+        assertEquals(mapOf(HomeFilter.ALL to 6, HomeFilter.WORKING to 2, HomeFilter.DONE to 2), s.counts)
     }
 
     @Test fun delegatedRowsNestUnderTheirParentAndUnknownPeersGoToOther() = runTest(dispatcher) {

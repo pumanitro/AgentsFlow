@@ -9,6 +9,7 @@ import type { AppProps } from 'next/app';
 import { api } from '../lib/ipc';
 import { saveUIState } from '../lib/ui-state';
 import { NotificationsProvider } from '../lib/use-notifications';
+import { createLongTaskGate } from '../../shared/long-task-gate';
 
 // The notifications drawer, mounted once for every page (the bell is in each header).
 const NotificationDrawer = dynamic(() => import('../components/notifications/NotificationDrawer'), { ssr: false });
@@ -20,6 +21,25 @@ export default function App({ Component, pageProps }: AppProps) {
   // identical URL — a no-op that leaves the file hidden. The token forces a fresh
   // URL each time so the file view always re-triggers.
   const openSeqRef = useRef(0);
+
+  // Tell main when the UI thread was blocked for a long time, so freezes leave
+  // a record. The gate drops short tasks and caps reports to a few a minute.
+  useEffect(() => {
+    if (typeof PerformanceObserver === 'undefined') return;
+    const gate = createLongTaskGate();
+    let obs: PerformanceObserver | null = null;
+    try {
+      obs = new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          if (gate.accept(e.duration, performance.now())) {
+            try { api().reportRendererStall?.({ ms: Math.round(e.duration), route: window.location.pathname }); } catch { /* best-effort */ }
+          }
+        }
+      });
+      obs.observe({ entryTypes: ['longtask'] });
+    } catch { /* long-task entries unsupported here */ }
+    return () => obs?.disconnect();
+  }, []);
 
   // App-wide handler for "open this file in Peers Flow" requests coming from the
   // `open_file` MCP tool (via the main process). Mounted here so it works from

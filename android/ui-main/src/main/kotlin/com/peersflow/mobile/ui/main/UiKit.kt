@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -105,10 +106,11 @@ internal fun StatusDot(color: Color, pulse: Boolean, modifier: Modifier = Modifi
     } else {
         1f
     }
-    Box(modifier.size(size).alpha(alpha).background(color, CircleShape))
+    // requiredSize: a short parent (a top bar title slot) can never squash it into a dash.
+    Box(modifier.requiredSize(size).alpha(alpha).background(color, CircleShape))
 }
 
-/** Small outlined label, e.g. "voice", "routine", "needs you". */
+/** Small outlined label, e.g. "voice", "routine". */
 @Composable
 internal fun Pill(text: String, color: Color, modifier: Modifier = Modifier, filled: Boolean = false, icon: ImageVector? = null) {
     Row(
@@ -125,6 +127,22 @@ internal fun Pill(text: String, color: Color, modifier: Modifier = Modifier, fil
         Text(text, color = if (filled) UiColors.bg else color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
+
+/** String resource of the plain word for a chat's state (see the states table in the chat top bar). */
+internal fun stateWordRes(state: String, pinned: Boolean): Int {
+    if (!pinned) return R.string.state_history
+    return when (state.lowercase()) {
+        ConvStates.WORKING -> R.string.state_working
+        ConvStates.BLOCKED, "needs-input" -> R.string.state_waiting
+        ConvStates.STARTING -> R.string.state_starting
+        ConvStates.DONE, "completed" -> R.string.state_done
+        ConvStates.FAILED, "error" -> R.string.state_failed
+        else -> R.string.state_idle
+    }
+}
+
+/** Colour of the state word: the dot's colour, except History reads muted (its dot is subtle). */
+internal fun stateWordColor(state: String, pinned: Boolean): Color = if (!pinned) UiColors.muted else dotStyle(state, pinned).color
 
 internal fun hhmm(ms: Long): String =
     DateTimeFormatter.ofPattern("HH:mm").format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))

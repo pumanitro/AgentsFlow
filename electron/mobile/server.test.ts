@@ -198,9 +198,9 @@ test('6th pair-scoped request within a minute -> 429', async () => {
   assert.equal(r.body.code, 'rate_limited');
 });
 
-test('body > 256 KB -> 400', async () => {
+test('body > 24 MB -> 400', async () => {
   const { token } = prod.pair();
-  const big = JSON.stringify({ text: 'x'.repeat(300 * 1024) });
+  const big = JSON.stringify({ text: 'x'.repeat(25 * 1024 * 1024) });
   const r = await req(prodPort, 'POST', '/conversations/c1/reply', { headers: jsonH(token), body: big });
   assert.equal(r.status, 400);
   assert.equal(r.body.code, 'bad_request');

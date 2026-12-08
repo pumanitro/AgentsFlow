@@ -13,7 +13,8 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface PeerDao {
-    @Query("SELECT * FROM peers ORDER BY id")
+    // Insertion order = the order the Mac sent (its sidebar order); replaceAll rewrites every row.
+    @Query("SELECT * FROM peers ORDER BY rowid")
     fun observeAll(): Flow<List<PeerEntity>>
 
     @Upsert

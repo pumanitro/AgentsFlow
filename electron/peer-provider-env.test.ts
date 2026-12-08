@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { isProviderEnvKey, providerEnvKeys, readPeerProviderEnv } from './peer-provider-env';
+import { approvePeerApiKey, isProviderEnvKey, providerEnvKeys, readPeerProviderEnv } from './peer-provider-env';
 
 function peer(files: Record<string, unknown>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'peersflow-provider-env-'));
@@ -79,4 +79,18 @@ test('the log view carries key names only, never values', () => {
   const keys = providerEnvKeys({ ANTHROPIC_AUTH_TOKEN: 'sk-secret', ANTHROPIC_BASE_URL: 'http://x' });
   assert.deepEqual(keys, ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']);
   assert(!JSON.stringify(keys).includes('sk-secret'));
+});
+
+test('approvePeerApiKey records the key tail so --resume skips the prompt', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-approve-'));
+  fs.mkdirSync(path.join(dir, '.claude'));
+  fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'sk-local-0123456789abcdefghijKLMN' } }));
+  const cfg = path.join(dir, 'claude.json');
+  fs.writeFileSync(cfg, JSON.stringify({ other: 1, customApiKeyResponses: { rejected: ['0123456789abcdefghijKLMN'.slice(-20)] } }));
+  assert.equal(approvePeerApiKey([dir], cfg), true);
+  assert.equal(approvePeerApiKey([dir], cfg), true);
+  const out = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+  assert.deepEqual(out.customApiKeyResponses, { approved: ['456789abcdefghijKLMN'], rejected: [] });
+  assert.equal(out.other, 1);
+  assert.equal(approvePeerApiKey([fs.mkdtempSync(path.join(os.tmpdir(), 'pf-none-'))], cfg), false);
 });

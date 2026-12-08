@@ -6,11 +6,9 @@ import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.JobSlice
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessageKinds
-import com.peersflow.mobile.wire.NeedsYouQuestion
 import com.peersflow.mobile.wire.OutboxItem
 import com.peersflow.mobile.wire.OutboxKind
 import com.peersflow.mobile.wire.PeerSummary
-import com.peersflow.mobile.wire.QuestionOption
 import com.peersflow.mobile.wire.ServerHealth
 import com.peersflow.mobile.wire.Sources
 
@@ -21,15 +19,15 @@ internal object PreviewData {
     val health = ServerHealth(hostname = "kebe-mbp", appVersion = "12.0.0", now = "2026-10-28T10:00:00Z", load1 = 3.42)
     val peers = listOf(PeerSummary("p1", "AgentsFlow", "~/Desktop/AgentsFlow"), PeerSummary("p2", "atlas", "~/code/atlas"))
 
-    private fun s(id: String, peer: String, title: String, state: String, detail: String = "", needsYou: Boolean = false,
+    private fun s(id: String, peer: String, title: String, state: String, detail: String = "",
                   pinned: Boolean = true, kind: String = "chat", by: String? = null) = ConversationSummary(
         id = id, peerId = peer, peerName = peers.first { it.id == peer }.name, title = title, detail = detail, state = state,
-        needsYou = needsYou, pinned = pinned, chatKind = kind, createdAt = "2026-10-28T09:00:00Z", updatedAt = "2026-10-28T09:30:00Z", delegatedBy = by,
+        pinned = pinned, chatKind = kind, createdAt = "2026-10-28T09:00:00Z", updatedAt = "2026-10-28T09:30:00Z", delegatedBy = by,
     )
 
     val summaries = listOf(
         s("c1", "p1", "Android home screen", "working", "Writing HomeScreen.kt"),
-        s("c2", "p2", "Tests for the council", "blocked", "Which database should I use?", needsYou = true),
+        s("c2", "p2", "Tests for the council", "blocked", "Which database should I use?"),
         s("c3", "p1", "Morning summary", "done", "3 tasks finished", kind = "routine"),
         s("c4", "p1", "Fix the login bug", "working", "Delegated sub-task", by = "c1"),
         s("c5", "p2", "Voice note: buy milk", "idle", kind = "voice"),
@@ -61,8 +59,6 @@ internal object PreviewData {
             JobSlice(
                 state = "blocked",
                 detail = "Waiting for an answer",
-                questions = listOf(NeedsYouQuestion("q1", "Which database should I use?", listOf(QuestionOption("Postgres"), QuestionOption("SQLite")))),
-                suggestedReply = "Postgres, like production",
             ),
         ),
         messages = listOf(
@@ -77,6 +73,10 @@ internal object PreviewData {
         hasOlder = true,
     )
 
+
     val noActions = ComposerActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {})
-    val noChatActions = ChatActions(noActions, {}, {}, {}, {}, {}, {}, {})
+    val noChatActions = ChatActions(noActions, {}, {}, {}, {}, {})
+
+    /** A pinned chat whose agent finished its turn: top bar shows Mark done. */
+    val idleChatState = chatState.copy(detail = ConversationDetail(summaries[0].copy(state = "idle"), JobSlice(state = "idle")))
 }

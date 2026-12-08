@@ -199,7 +199,7 @@ function ItemRow({ item, color }: { item: KeeperItem; color: string }) {
         {item.status === 'relaunching' && <span style={{ color }}> · starting it again</span>}
         {item.detail && (
           <span style={{ color: stalled ? color : undefined }} className={stalled ? '' : 'text-muted'}>
-            {' · '}{stalled ? `Needs you: ${item.detail}` : item.detail}
+            {' · '}{item.detail}
           </span>
         )}
       </div>

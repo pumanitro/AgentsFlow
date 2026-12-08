@@ -16,7 +16,7 @@ const C = require('./config');
 
 const ELECTRON = path.join(C.PF_REPO, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
 const WRAPPER = path.join(C.PF_E2E, 'wrapper.js');
-const MAIN = path.join(C.PF_REPO, 'dist/electron/electron/main.js');
+const MAIN = path.join(C.PF_DIST_ROOT, 'electron/electron/main.js');
 const TIMEOUT_MS = 60_000;
 
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
@@ -74,6 +74,7 @@ function cleanEnv() {
   const nodeBin = path.dirname(process.execPath);
   env.PATH = [path.join(os.homedir(), '.local/bin'), nodeBin, ...keep.filter((p) => p !== nodeBin)].join(':');
   Object.assign(env, {
+    PF_DIST_ROOT: C.PF_DIST_ROOT,
     NODE_ENV: 'production',
     AGENTSFLOW_USER_DATA: C.PF_USERDATA,
     PEERSFLOW_HOOKGUARDS: '0',

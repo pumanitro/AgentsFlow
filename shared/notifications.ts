@@ -56,9 +56,9 @@ export const isOpen = (n: Pick<UserNotification, 'dismissedAt'>) => !n.dismissed
  * the agent asked its questions as plain text in its chat, and the user answers
  * there by typing. Nothing is ever answered inside Peers Flow's notification UI.
  */
-export const ACTION_POINTER_LINE = 'Look inside the chat — it needs you';
+export const ACTION_POINTER_LINE = 'Look inside the chat to answer';
 
-/** Badge numbers for the bell: open "needs you" notices, and whether any warning is open. */
+/** Badge numbers for the bell: open action notices, and whether any warning is open. */
 export function countsOf(list: UserNotification[]): { action: number; warn: number } {
   let action = 0, warn = 0;
   for (const n of list) { if (!isOpen(n)) continue; if (n.level === 'action') action++; else warn++; }

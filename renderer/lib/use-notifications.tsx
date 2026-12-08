@@ -22,7 +22,7 @@ export interface NotificationsUI {
   focusId: string | null;
   setFocusId: (id: string | null) => void;
   ring: boolean;
-  /** The last "needs you" notice was just dismissed: the drawer says so in green. */
+  /** The last action notice was just dismissed: the drawer says so in green. */
   justCleared: boolean;
   actions: NotificationActions;
 }

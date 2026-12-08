@@ -4,6 +4,8 @@ import { createPathLinkProvider } from '../lib/path-links';
 import { cleanTerminalCopy, cleanOsc52Copy, type CopyRow } from '../../shared/terminal-copy';
 import { decodeOsc52 } from '../../shared/terminal-osc52';
 import type { RemoteHostStatus } from '../../shared/types';
+import { splitReplay } from '../../shared/replay-chunks';
+import { chatOpenReport, FIRST_DATA_WAIT_MS } from '../../shared/chat-open';
 
 interface Props {
   conversationId?: string;
@@ -31,13 +33,6 @@ interface Props {
   followOnOpen?: boolean;
 }
 
-interface ScrollState {
-  viewportY: number;
-  baseY: number;
-  rows: number;
-  altBuffer: boolean;
-}
-
 // Private xterm 5.3 internals, reached for at teardown — see disposeTerm below.
 interface XtermViewport {
   _refreshAnimationFrame: number | null;
@@ -54,7 +49,6 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
   remoteRef.current = remote;
   baseDirRef.current = baseDir ?? shellCwd;
   const cleanupRef = useRef<(() => void) | null>(null);
-  const scrollToLineRef = useRef<((line: number) => void) | null>(null);
   const termFocusRef = useRef<() => void>(() => {});
   const [termGen, setTermGen] = useState(0);
   // True while a remote chat's attach is waiting for its host to connect.
@@ -78,7 +72,6 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
   const followOnOpenRef = useRef(followOnOpen);
   followOnOpenRef.current = followOnOpen;
 
-  const [scroll, setScroll] = useState<ScrollState>({ viewportY: 0, baseY: 0, rows: 0, altBuffer: false });
 
   useEffect(() => {
     let disposed = false;
@@ -87,6 +80,31 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
     let detach: (() => void) | null = null;
 
     (async () => {
+      // How long this chat open took, phase by phase; sent once to main for the perf log.
+      const tStart = performance.now();
+      let tImported = tStart;
+      let tAttachStart = tStart;
+      let tAttachEnd = tStart;
+      let firstDataAt: number | null = null;
+      let replayDone: { start: number | null; end: number | null; chunks: number } | null = null;
+      let replayLength = 0;
+      let reportSent = false;
+      let reportTimer: number | null = null;
+      const maybeReport = (timedOut: boolean) => {
+        if (reportSent || disposed || !conversationId || shellId || !replayDone) return;
+        if (firstDataAt === null && !timedOut) {
+          // Live output may never come (an idle chat), so report without it after a while.
+          if (reportTimer === null) reportTimer = window.setTimeout(() => maybeReport(true), FIRST_DATA_WAIT_MS);
+          return;
+        }
+        reportSent = true;
+        if (reportTimer !== null) { clearTimeout(reportTimer); reportTimer = null; }
+        const marks = {
+          start: tStart, imported: tImported, attachStart: tAttachStart, attachEnd: tAttachEnd,
+          replayStart: replayDone.start, replayEnd: replayDone.end, firstData: firstDataAt,
+        };
+        try { api().reportChatOpen?.(chatOpenReport(conversationId, marks, replayLength, replayDone.chunks)); } catch { /* timing is best-effort */ }
+      };
       let xtermMod, fitMod, linksMod;
       try {
         xtermMod = await import('xterm');
@@ -97,6 +115,7 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         console.error('[agentsflow] failed to import xterm modules', err);
         return;
       }
+      tImported = performance.now();
       if (disposed || !containerRef.current) return;
 
       // Open every terminal link in the system browser by handing the REAL url
@@ -233,26 +252,12 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         try {
           fit.fit();
           if (channelId) api().resizeTerminal(channelId, term.cols, term.rows);
-          sync();
         } catch {}
       };
       requestAnimationFrame(refit);
       const fontsApi = (document as Document & { fonts?: { ready?: Promise<unknown> } }).fonts;
       fontsApi?.ready?.then(refit).catch(() => undefined);
 
-      const sync = () => {
-        if (disposed) return;
-        setScroll({
-          viewportY: term.buffer.active.viewportY,
-          baseY: term.buffer.active.baseY,
-          rows: term.rows,
-          altBuffer: term.buffer.active.type === 'alternate',
-        });
-      };
-      sync();
-      const scrollDisp = term.onScroll(sync);
-      const bufDisp = term.buffer.onBufferChange(sync);
-      scrollToLineRef.current = (line: number) => term.scrollToLine(line);
 
       const focusTerm = () => { try { term.focus(); } catch {} };
       termFocusRef.current = focusTerm;
@@ -345,6 +350,7 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
       let cid: string;
       let replay = '';
       if (remoteRef.current && !shellId) setConnecting(true);
+      tAttachStart = performance.now();
       try {
         if (shellId && shellCwd) {
           const res = await api().attachShellTerminal(shellId, shellCwd, term.cols, term.rows);
@@ -362,6 +368,8 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         if (!disposed) term.write(`\r\n\x1b[31m[attach failed] ${(err as Error)?.message ?? err}\x1b[0m\r\n`);
         return;
       }
+      tAttachEnd = performance.now();
+      replayLength = replay.length;
       channelId = cid;
       if (!disposed) setConnecting(false);
 
@@ -401,7 +409,8 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
       const FOLLOW_QUIET_MS = 600;
       const FOLLOW_MAX_MS = 8000;
       const followDeadline = performance.now() + FOLLOW_MAX_MS;
-      let following = followOnOpenRef.current;
+      // Any replay is history the user wants to land below, so follow it too.
+      let following = followOnOpenRef.current || replay.length > 0;
       let followTimer: number | null = null;
       const stopFollowing = () => {
         following = false;
@@ -430,10 +439,11 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         // window only starts with the first write; this bounds a silent attach.
         followTimer = window.setTimeout(stopFollowing, FOLLOW_MAX_MS);
       }
-      const afterWrite = () => { sync(); pinToBottom(); };
+      const afterWrite = () => { pinToBottom(); };
 
       const offData = api().onTerminalData((id, data) => {
         if (id !== cid) return;
+        if (firstDataAt === null) { firstDataAt = performance.now(); maybeReport(false); }
         term.write(data, afterWrite);
       });
       const offExit = api().onTerminalExit((id, reason) => {
@@ -504,7 +514,18 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
 
       // Replay buffered history now that the data listener is registered. Doing
       // this earlier would race with listener wiring and the replay would be lost.
-      if (replay) term.write(replay, afterWrite);
+      // Written in slices: xterm parses one write call without yielding, so a 4 MB
+      // replay in one call froze the window; between calls it yields every 12 ms.
+      if (replay) {
+        const slices = splitReplay(replay);
+        const tReplayStart = performance.now();
+        slices.forEach((s, i) => term.write(s, i === slices.length - 1
+          ? () => { afterWrite(); replayDone = { start: tReplayStart, end: performance.now(), chunks: slices.length }; maybeReport(false); }
+          : afterWrite));
+      } else {
+        replayDone = { start: null, end: null, chunks: 0 };
+        maybeReport(false);
+      }
 
       // In alternate-screen mode (TUI apps like Claude Code), xterm has no scrollback,
       // so wheel events have no effect. Translate them into Page Up/Down bytes the app can read.
@@ -547,7 +568,6 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         try {
           fit.fit();
           api().resizeTerminal(cid, term.cols, term.rows);
-          sync();
           pinToBottom();
         } catch {}
       });
@@ -556,8 +576,7 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
       detach = () => {
         stopFollowing();
         pathLinks.dispose();
-        scrollDisp.dispose();
-        bufDisp.dispose();
+        if (reportTimer !== null) { clearTimeout(reportTimer); reportTimer = null; }
         ro.disconnect();
         container.removeEventListener('mousedown', onContainerMouseDown);
         container.removeEventListener('focusin', onFocusIn);
@@ -568,7 +587,6 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
         container.removeEventListener('wheel', onWheel, { capture: true } as any);
         if (channelId) api().detachTerminal(channelId).catch(() => undefined);
         disposeTerm();
-        scrollToLineRef.current = null;
         termFocusRef.current = () => {};
       };
     })();

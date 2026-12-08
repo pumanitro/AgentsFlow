@@ -17,9 +17,9 @@ function measureHeaderBottom(): number {
 /**
  * The 400 px panel along the right edge, below the header. No backdrop: the
  * page behind stays usable, the bell toggles the panel, ✕ and Escape close it.
- * "Needs you" holds a pointer card per open action notice (the agent's
- * questions are plain text in its chat, answered by typing there); "Earlier" a
- * row per open warning, each closed with one ✕.
+ * First a pointer card per open action notice (the agent's questions are
+ * plain text in its chat, answered by typing there); then, under "Warnings", a
+ * row per open warning, each closed with one ✕. Nothing open: one empty box.
  */
 export default function NotificationDrawer() {
   const { available, open, setOpen, list, counts, focusId, setFocusId, justCleared, actions } = useNotificationsUI();
@@ -71,7 +71,7 @@ export default function NotificationDrawer() {
 
   if (!available || !open) return null;
 
-  const needs = list.filter((n) => n.level === 'action');
+  const actionNotices = list.filter((n) => n.level === 'action');
   const warns = list.filter((n) => n.level === 'warn');
   // Close the drawer so it does not cover the chat the user is sent to.
   const openChat = (conversationId: string) => {
@@ -92,34 +92,24 @@ export default function NotificationDrawer() {
         <BellIcon />
         <b className="text-[13px] font-semibold">Notifications</b>
         <span className="text-subtle">·</span>
-        {counts.action
-          ? <span className="text-[12px] text-orange-500">{counts.action} needs you</span>
-          : <span className="text-[12px] text-ok">nothing needs you</span>}
+        {counts.action + counts.warn
+          ? <span className={`text-[12px] ${counts.action ? 'text-orange-500' : 'text-warn'}`}>{counts.action + counts.warn} open</span>
+          : <span className="text-[12px] text-ok">all clear</span>}
         <button type="button" className={`ml-auto ${X_BTN}`} title="Close (Esc)" aria-label="Close the panel" onClick={() => setOpen(false)}>✕</button>
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col gap-2.5">
-        <div className={SECTION}><span className="w-[3px] h-3 rounded-sm bg-orange-500" />Needs you</div>
-        {needs.length === 0 && (
-          <div className={`text-[12px] px-2.5 py-2 border border-dashed rounded-md flex items-center gap-1.5 ${justCleared ? 'text-ok border-ok/45' : 'text-subtle border-border'}`}>
-            {justCleared && <span aria-hidden="true">✓</span>}
-            Nothing needs you right now.
-          </div>
-        )}
-        {needs.map((n) => (
+        {actionNotices.map((n) => (
           <div key={n.id} id={`notification-${n.id}`}>
             <NotificationCard n={n} fileActions={fileActionsFor(n.id)} onOpenChat={openChat} onDismiss={() => dismiss(n.id)} />
           </div>
         ))}
 
-        <div className={`${SECTION} justify-between mt-1.5`}>
-          <span className="flex items-center gap-1.5"><span className="w-[3px] h-3 rounded-sm bg-subtle" />Earlier</span>
-          {warns.length > 0 && (
+        {warns.length > 0 && (
+          <div className={`${SECTION} justify-between ${actionNotices.length > 0 ? 'mt-1.5' : ''}`}>
+            <span className="flex items-center gap-1.5"><span className="w-[3px] h-3 rounded-sm bg-warn" />Warnings</span>
             <button type="button" className="normal-case tracking-normal text-[11px] text-accent hover:underline" onClick={clearAll}>Clear all</button>
-          )}
-        </div>
-        {warns.length === 0 && (
-          <div className="text-[12px] text-subtle px-2.5 py-2 border border-dashed border-border rounded-md">Nothing here.</div>
+          </div>
         )}
         {warns.map((n) => (
           <div key={n.id} id={`notification-${n.id}`} className="flex gap-2 items-start px-2 py-[7px] rounded-md border border-border/70 bg-bg/40">
@@ -132,6 +122,12 @@ export default function NotificationDrawer() {
             <button type="button" className={`${X_BTN} !w-5 !h-5 text-[11px]`} title="Close — one click" aria-label={`Close ${n.title}`} onClick={() => dismiss(n.id)}>✕</button>
           </div>
         ))}
+        {actionNotices.length === 0 && warns.length === 0 && (
+          <div className={`text-[12px] px-2.5 py-2 border border-dashed rounded-md flex items-center gap-1.5 ${justCleared ? 'text-ok border-ok/45' : 'text-subtle border-border'}`}>
+            {justCleared && <span aria-hidden="true">✓</span>}
+            No notifications.
+          </div>
+        )}
         {err && <div className="text-[11px] text-err">{err}</div>}
       </div>
     </aside>

@@ -26,13 +26,13 @@ beforeEach(() => {
   calls.page = [];
   patch(summariesMod, 'toSummary', (c: Conversation): ConversationSummary => ({
     id: c.id, peerId: c.directoryId, peerName: 'p', title: c.title, detail: '', state: c.state as never, rawState: c.state,
-    needsYou: c.state === 'blocked', pinned: c.pinned, provider: c.provider ?? 'claude', chatKind: 'chat',
+    pinned: c.pinned, provider: c.provider ?? 'claude', chatKind: 'chat',
     createdAt: c.createdAt, updatedAt: c.createdAt, hasSession: !!c.sessionId,
   }));
   patch(summariesMod, 'orderSummaries', (list: ConversationSummary[], order: { id: string }[]) =>
     [...list].sort((a, b) => order.findIndex((x) => x.id === a.id) - order.findIndex((x) => x.id === b.id)));
   patch(summariesMod, 'filterSummaries', (list: ConversationSummary[], filter: string | null) =>
-    filter === 'needs' ? list.filter((s) => s.needsYou) : list);
+    filter === 'working' ? list.filter((s) => s.state === 'working') : list);
   patch(tailerMod, 'readMessagesPage', (file: string, o: { before?: number; limit: number }): MessagesPage => {
     calls.page.push({ file, o });
     return { entries: [], hasMore: false, cursor: 0, end: 10 };
@@ -163,6 +163,17 @@ test('GET /peers maps tracked directories', async () => {
   });
 });
 
+test('GET /peers follows the desktop sidebar order: newest chat first, then added date', async () => {
+  const dirs = [
+    { ...dir('old', 'Old'), addedAt: '2026-01-01T00:00:00Z' },
+    { ...dir('fresh', 'Fresh'), addedAt: '2026-11-30T00:00:00Z' },
+    { ...dir('busy', 'Busy'), addedAt: '2025-01-01T00:00:00Z' },
+  ];
+  const t = setup({ store: { ...setup().deps.store, getDirectories: () => dirs, getConversations: () => [conv('x', { directoryId: 'busy', createdAt: '2026-12-01T00:00:00Z' })] } });
+  const r = await t.call('GET /peers');
+  assert.deepEqual(r.peers.map((p: { id: string }) => p.id), ['busy', 'fresh', 'old']);
+});
+
 test('GET /me finds the LISA peer case-insensitively', async () => {
   const t = setup();
   const me = await t.call('GET /me');
@@ -171,12 +182,12 @@ test('GET /me finds the LISA peer case-insensitively', async () => {
   assert.equal(me.device.tokenHash, undefined);
 });
 
-test('GET /conversations applies pinned order and filter=needs', async () => {
+test('GET /conversations applies pinned order and filter=working', async () => {
   const t = setup();
   const all = await t.call('GET /conversations');
   assert.deepEqual(all.summaries.map((s: ConversationSummary) => s.id), ['c2', 'c1', 'c3', 'c4']);
-  const needs = await t.call('GET /conversations', { query: 'filter=needs' });
-  assert.deepEqual(needs.summaries.map((s: ConversationSummary) => s.id), ['c2']);
+  const working = await t.call('GET /conversations', { query: 'filter=working' });
+  assert.deepEqual(working.summaries.map((s: ConversationSummary) => s.id), ['c1', 'c3', 'c4']);
 });
 
 test('GET /conversations does not read job state for a conversation without daemonShort', async () => {
@@ -357,6 +368,20 @@ test('stop / done / reopen', async () => {
   await rejects(t.call('POST /conversations/:id/done', { params: { id: 'zz' } }), 404);
 });
 
+test('POST /conversations/:id/model validates, routes and reports failures', async () => {
+  const calls: [string, string][] = [];
+  const t = setup({ setModel: async (c, m) => { if (m === 'opus') throw new Error('boom'); calls.push([c.id, m]); } });
+  assert.deepEqual(await t.call('POST /conversations/:id/model', { params: { id: 'c1' }, body: { model: 'sonnet' } }), { ok: true });
+  assert.deepEqual(await t.call('POST /conversations/:id/model', { params: { id: 'c1' }, body: { model: '' } }), { ok: true });
+  assert.deepEqual(calls, [['c1', 'sonnet'], ['c1', '']]);
+  await rejects(t.call('POST /conversations/:id/model', { params: { id: 'c1' }, body: { model: 'gpt-5' } }), 400);
+  await rejects(t.call('POST /conversations/:id/model', { params: { id: 'c1' }, body: {} }), 400);
+  await rejects(t.call('POST /conversations/:id/model', { params: { id: 'zz' }, body: { model: 'haiku' } }), 404);
+  await rejects(t.call('POST /conversations/:id/model', { params: { id: 'c3' }, body: { model: 'haiku' } }), 503);
+  await rejects(t.call('POST /conversations/:id/model', { params: { id: 'c1' }, body: { model: 'opus' } }), 409);
+  await rejects(setup({}).call('POST /conversations/:id/model', { params: { id: 'c1' }, body: { model: 'haiku' } }), 503);
+});
+
 test('outcomes, notifications and vocabulary', async () => {
   const dismissed: string[] = [];
   const t = setup({
@@ -442,4 +467,47 @@ test('a voice task on a peer without the voice-task skill gets the brief inline 
   assert.ok(s.prompt.includes('<spoken>'));
   assert.ok(s.prompt.includes('check the build'));
   assert.equal(s.chatKind, 'voice');
+});
+
+// ---- models + skills (phone composer pickers) ----
+
+const cmd = (name: string, scope: 'project' | 'user' = 'user', kind: 'command' | 'skill' = 'skill') =>
+  ({ name, invocation: `/${name}`, description: `does ${name}`, scope, kind, source: `/s/${name}` });
+
+test('GET /models lists the five Claude aliases, default first', async () => {
+  const t = setup();
+  assert.equal(t.routes.get('GET /models')!.scope, 'view');
+  const r = await t.call('GET /models');
+  assert.deepEqual(r.models.map((m: { id: string }) => m.id), ['', 'fable', 'opus', 'sonnet', 'haiku']);
+  assert.equal(r.models[0].label, 'Default');
+});
+
+test('GET /peers/:id/skills returns ordered summaries without source', async () => {
+  const seen: string[] = [];
+  const t = setup({ listSkills: async (d) => { seen.push(d.id); return [cmd('zeta'), cmd('alpha', 'project', 'command'), cmd('beta')]; } });
+  assert.equal(t.routes.get('GET /peers/:id/skills')!.scope, 'view');
+  const r = await t.call('GET /peers/:id/skills', { params: { id: 'a' } });
+  assert.deepEqual(r.skills.map((s: { name: string }) => s.name), ['alpha', 'beta', 'zeta']);
+  assert.deepEqual(r.skills[0], { name: 'alpha', invocation: '/alpha', description: 'does alpha', kind: 'command', scope: 'project' });
+  assert.deepEqual(seen, ['a']);
+});
+
+test('GET /peers/:id/skills: unknown peer 404', async () => {
+  const t = setup({ listSkills: async () => [cmd('x')] });
+  await rejects(t.call('GET /peers/:id/skills', { params: { id: 'zz' } }), 404, 'not_found');
+});
+
+test('GET /peers/:id/skills: missing or throwing lister gives an empty list', async () => {
+  const a = setup();
+  assert.deepEqual(await a.call('GET /peers/:id/skills', { params: { id: 'a' } }), { skills: [] });
+  const b = setup({ listSkills: async () => { throw new Error('ssh down'); } });
+  assert.deepEqual(await b.call('GET /peers/:id/skills', { params: { id: 'l' } }), { skills: [] });
+});
+
+test('spawn: model "" reaches spawn as undefined, "opus" unchanged', async () => {
+  const t = setup();
+  await t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'chat', clientId: 'm1', model: '' } });
+  await t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'chat', clientId: 'm2', model: 'opus' } });
+  assert.equal(t.spawns[0].model, undefined);
+  assert.equal(t.spawns[1].model, 'opus');
 });

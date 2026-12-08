@@ -18,7 +18,7 @@ export function BellIcon({ size = 14 }: { size?: number }) {
 export default function NotificationBell() {
   const { available, counts, open, setOpen, ring } = useNotificationsUI();
   if (!available) return null;
-  const parts = [`${counts.action} need${counts.action === 1 ? 's' : ''} you`];
+  const parts = [`${counts.action} open`];
   if (counts.warn) parts.push(`${counts.warn} went wrong`);
   return (
     <button

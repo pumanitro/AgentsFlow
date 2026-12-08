@@ -19,7 +19,11 @@ module.exports = {
   PF_SIDE: Number(process.env.PF_SIDE || 47832),
   PF_PIDFILE: path.join(PF_TMP, 'pf-mobile.pid'),
   PF_LOG: path.join(PF_TMP, 'pf-mobile.log'),
-  EVIDENCE: '/Users/iij/.claude/plan-and-execute/AgentsFlow-mobile-app/evidence',
+  EVIDENCE: process.env.EVIDENCE || '/Users/iij/.claude/plan-and-execute/AgentsFlow-mobile-app/evidence',
+  // Where the compiled desktop lives; a farm outside the repo keeps the live app's dist/ untouched.
+  PF_DIST_ROOT: process.env.PF_DIST_ROOT || path.join(PF_REPO, 'dist'),
+  PF_ATLAS_PEER: path.join(PF_TMP, 'pf-scratch-atlas'),
+  ATLAS_PEER_ID: 'peer-atlas-test',
   TRANSCRIPTS: path.join(os.homedir(), '.claude', 'projects', munge(PF_SCRATCH_PEER)),
   PEER_ID: 'peer-lisa-test',
   munge,

@@ -12,6 +12,7 @@
 // variables into the environment of the `claude --bg` we spawn. A peer with no
 // such variables gets an empty result and keeps its exact old launch.
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 // Settings files in precedence order: later entries override earlier ones,
@@ -79,4 +80,35 @@ export function readPeerProviderEnv(dirs: string[]): Record<string, string> {
 /** Log-safe view: the key names only, never a value (tokens and keys live here). */
 export function providerEnvKeys(env: Record<string, string>): string[] {
   return Object.keys(env).sort();
+}
+
+/**
+ * An interactive `claude` (the `--resume` PTY) that finds ANTHROPIC_API_KEY in
+ * a peer's settings env stops on "Detected a custom API key — use it?" until
+ * someone answers; `--bg` and `-p` never ask. A chat whose daemon is gone is
+ * reopened that way, so a provider-routed peer's chat opened onto that prompt
+ * instead of its history. Claude Code skips the prompt for keys whose last 20
+ * characters are in `customApiKeyResponses.approved` of ~/.claude.json, so we
+ * record the peer's own key there before spawning. Best-effort: any failure
+ * just leaves the prompt in place.
+ */
+export function approvePeerApiKey(dirs: string[], configFile = path.join(os.homedir(), '.claude.json')): boolean {
+  const key = readPeerProviderEnv(dirs).ANTHROPIC_API_KEY;
+  if (!key) return false;
+  const tail = key.slice(-20);
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8')) as Record<string, any>;
+    const responses = cfg.customApiKeyResponses ?? {};
+    const approved: string[] = Array.isArray(responses.approved) ? responses.approved : [];
+    if (approved.includes(tail)) return true;
+    const rejected: string[] = Array.isArray(responses.rejected) ? responses.rejected : [];
+    cfg.customApiKeyResponses = { ...responses, approved: [...approved, tail], rejected: rejected.filter((k) => k !== tail) };
+    const tmp = `${configFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, configFile);
+    return true;
+  } catch (err) {
+    console.warn('[agentsflow][provider-env] could not pre-approve peer API key', { err: String(err) });
+    return false;
+  }
 }

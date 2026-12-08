@@ -1188,7 +1188,7 @@ function buildMockNotifications(nowMs: number): UserNotification[] {
     {
       id: 'mock-notif-timesheet',
       level: 'action',
-      title: 'Abilitie timesheet (1–15 Oct) is ready — needs you',
+      title: 'Abilitie timesheet (1–15 Oct) is ready',
       body: 'I prepared the timesheet PDF from this month\'s commits. I asked 4 questions in the chat — answer them there, then send the email to Abilitie yourself.',
       source: { kind: 'routine', conversationTitle: 'Abilitie timesheet · 15 Oct 09:00', peerName: 'LISA', routineName: 'Abilitie timesheet' },
       createdAt: iso(4),

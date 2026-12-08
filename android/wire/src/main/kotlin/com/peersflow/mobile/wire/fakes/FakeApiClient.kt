@@ -10,6 +10,9 @@ import com.peersflow.mobile.wire.MeResponse
 import com.peersflow.mobile.wire.DeviceInfo
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessagesPage
+import com.peersflow.mobile.wire.ModelCatalog
+import com.peersflow.mobile.wire.ModelOption
+import com.peersflow.mobile.wire.SkillSummary
 import com.peersflow.mobile.wire.MobileNotification
 import com.peersflow.mobile.wire.PairRequest
 import com.peersflow.mobile.wire.PairResponse
@@ -83,6 +86,11 @@ class FakeApiClient(
 
     override suspend fun peers(): ApiResult<List<PeerSummary>> = answer { peers.toList() }
 
+    val modelList: MutableList<ModelOption> = ModelCatalog.FALLBACK.toMutableList()
+    val skillsByPeer: MutableMap<String, List<SkillSummary>> = mutableMapOf()
+    override suspend fun models(): ApiResult<List<ModelOption>> = answer { modelList.toList() }
+    override suspend fun skills(peerId: String): ApiResult<List<SkillSummary>> = answer { skillsByPeer[peerId].orEmpty() }
+
     override suspend fun conversations(filter: String?, peerId: String?): ApiResult<List<ConversationSummary>> = answer {
         summaries.filter { peerId == null || it.peerId == peerId }
     }
@@ -111,6 +119,8 @@ class FakeApiClient(
     }
 
     override suspend fun stop(id: String): ApiResult<Unit> = answer { actions += "stop" to id }
+
+    override suspend fun setModel(id: String, model: String): ApiResult<Unit> = answer { actions += "model:$model" to id }
 
     override suspend fun done(id: String): ApiResult<Unit> = answer { actions += "done" to id }
 

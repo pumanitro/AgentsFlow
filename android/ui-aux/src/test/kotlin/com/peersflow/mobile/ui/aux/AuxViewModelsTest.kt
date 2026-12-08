@@ -166,4 +166,12 @@ class AuxViewModelsTest {
         assertEquals(1, vm.state.value.unseen)
         assertNull(vm.state.value.awayHeader)
     }
+
+    @Test fun outcomes_listsOnlyOutcomeKind() = runTest {
+        val clock = Clock.fixed(Instant.parse("2026-10-28T12:00:00Z"), ZoneOffset.UTC)
+        val legacy = FeedItem(2, "needs-" + "you", "c2", "Old question", "Lisa", "2026-10-28T09:00:00Z")
+        val repo = InMemoryOutcomesRepository(listOf(item(1, "2026-10-28T08:00:00Z"), legacy))
+        val vm = OutcomesViewModel(repo, RecordingVoice(), InMemoryConversationRepository(), clock)
+        assertEquals(listOf(1L), vm.state.value.groups.flatMap { g -> g.items.map { it.seq } })
+    }
 }

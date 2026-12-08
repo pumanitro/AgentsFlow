@@ -36,6 +36,11 @@ const SUMMARY_TOP_N = 10;
 const LABEL_SLOW_MS: Record<string, number> = {
   'poll:listAgents': 1500,
   'poll:tick': 1500,
+  // Renderer-reported (electron/renderer-perf.ts): a chat open or UI task is only felt past these.
+  'chat:open': 1000,
+  'chat:replay': 250,
+  'chat:firstData': 3000,
+  'renderer:longtask': 200,
 };
 function slowThreshold(label: string): number {
   return LABEL_SLOW_MS[label] ?? SLOW_MS;

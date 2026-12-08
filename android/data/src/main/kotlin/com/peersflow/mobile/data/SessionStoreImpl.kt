@@ -83,11 +83,11 @@ class SessionStoreImpl(ctx: Context) : SessionStore {
     internal data class StoredPrefs(
         val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false,
         val speakAlways: Boolean = true, val quietFrom: Int? = null, val quietTo: Int? = null,
-        val ttsVoice: String = "marin", val liveStt: Boolean = true,
+        val ttsVoice: String = "marin", val liveStt: Boolean = true, val chatModel: String = "",
     ) {
-        fun toPrefs() = VoicePrefs(voicePeerId, stayConnected, biometric, speakAlways, quietFrom, quietTo, ttsVoice, liveStt)
+        fun toPrefs() = VoicePrefs(voicePeerId, stayConnected, biometric, speakAlways, quietFrom, quietTo, ttsVoice, liveStt, chatModel)
         companion object {
-            fun of(p: VoicePrefs) = StoredPrefs(p.voicePeerId, p.stayConnected, p.biometric, p.speakAlways, p.quietFrom, p.quietTo, p.ttsVoice, p.liveStt)
+            fun of(p: VoicePrefs) = StoredPrefs(p.voicePeerId, p.stayConnected, p.biometric, p.speakAlways, p.quietFrom, p.quietTo, p.ttsVoice, p.liveStt, p.chatModel)
         }
     }
 

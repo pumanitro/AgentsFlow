@@ -1,0 +1,7 @@
+total 256
+drwxr-xr-x@ 6 iij  staff    192 Nov 22 18:16 .
+drwxr-xr-x@ 3 iij  staff     96 Nov 22 18:15 ..
+-rw-r--r--@ 1 iij  staff  31236 Nov 22 18:16 phone1-0dd4dc18c619.jpg
+-rw-r--r--@ 1 iij  staff  31236 Nov 22 18:15 phone1-f61d2e51ebc4.jpg
+-rw-r--r--@ 1 iij  staff  30090 Nov 22 18:16 phone2-0dd4dc18c619.jpg
+-rw-r--r--@ 1 iij  staff  31236 Nov 22 18:15 phone2-f61d2e51ebc4.jpg

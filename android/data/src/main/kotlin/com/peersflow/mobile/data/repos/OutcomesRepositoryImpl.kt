@@ -21,7 +21,7 @@ import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Outcome / needs-you feed. Collects `events.events` itself for `Feed` (the conversation repo ignores them) and
+ * Outcome feed. Collects `events.events` itself for `Feed` (the conversation repo ignores them) and
  * replays everything newer than [latestSeq] on every `Welcome`. Items are stored once per seq, so a live event
  * and a replay of the same item never double up, and an item already seen stays seen.
  */

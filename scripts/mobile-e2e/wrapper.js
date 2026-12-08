@@ -11,7 +11,7 @@ const http = require('http');
 const path = require('path');
 
 const REPO = '/Users/iij/Desktop/AgentsFlow';
-const MAIN = path.join(REPO, 'dist', 'electron', 'electron', 'main.js');
+const MAIN = path.join(process.env.PF_DIST_ROOT || path.join(REPO, 'dist'), 'electron', 'electron', 'main.js');
 const SIDE_PORT = Number(process.env.PF_SIDE_PORT || 47832);
 
 const realElectron = require('electron');

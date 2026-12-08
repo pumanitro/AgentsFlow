@@ -26,7 +26,7 @@ class FakeSocket extends EventEmitter {
 
 const device = (id = 'dev1'): DeviceRecord => ({ id, name: 'p', tokenHash: 'h', scopes: ['view'], createdAt: '', lastSeenAt: '', cursor: 0 });
 const summary = (id: string, title = id): ConversationSummary => ({
-  id, peerId: 'a', peerName: 'A', title, detail: '', state: 'working', rawState: 'working', needsYou: false, pinned: true,
+  id, peerId: 'a', peerName: 'A', title, detail: '', state: 'working', rawState: 'working', pinned: true,
   provider: 'claude', chatKind: 'chat', createdAt: '', updatedAt: '', hasSession: true,
 });
 

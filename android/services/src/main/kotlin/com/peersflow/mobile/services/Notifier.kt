@@ -22,11 +22,10 @@ import com.peersflow.mobile.wire.MobileNotification
 /** Notification channels and every notification the app posts. Posting is skipped silently without POST_NOTIFICATIONS. */
 object Notifier {
     const val CHANNEL_OUTCOMES = "outcomes"
-    const val CHANNEL_NEEDS_YOU = "needs-you"
+    const val CHANNEL_ALERTS = "alerts"
     const val CHANNEL_CONNECTION = "connection"
 
     const val GROUP_OUTCOMES = "outcomes"
-    const val GROUP_NEEDS_YOU = "needs-you"
 
     /** Extra on the "Open" launch intent; MainActivity navigates to `chat/<id>`. */
     const val EXTRA_CONVERSATION_ID = "conversationId"
@@ -35,11 +34,7 @@ object Notifier {
     const val NOTIF_ID_MAC_BACK = 2
     const val NOTIF_ID_OFFLINE = 3
 
-    val NEEDS_YOU_VIBRATION = longArrayOf(0, 200, 100, 200)
-
     fun outcomeId(seq: Long): Int = 1000 + (seq % 100_000).toInt()
-
-    fun needsYouId(seq: Long): Int = 200_000 + (seq % 100_000).toInt()
 
     fun appNoticeId(id: String): Int = 400_000 + (id.hashCode() and 0x7FFFFFFF) % 100_000
 
@@ -50,6 +45,7 @@ object Notifier {
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL) }
         nm.createNotificationChannels(
             listOf(
                 NotificationChannel(CHANNEL_OUTCOMES, "Finished work", NotificationManager.IMPORTANCE_HIGH).apply {
@@ -57,11 +53,10 @@ object Notifier {
                     setSound(sound, attrs)
                     enableVibration(true)
                 },
-                NotificationChannel(CHANNEL_NEEDS_YOU, "Needs you", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "A chat is waiting for your answer"
+                NotificationChannel(CHANNEL_ALERTS, "Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Warnings from your Mac"
                     setSound(sound, attrs)
                     enableVibration(true)
-                    vibrationPattern = NEEDS_YOU_VIBRATION
                 },
                 NotificationChannel(CHANNEL_CONNECTION, "Connection", NotificationManager.IMPORTANCE_MIN).apply {
                     description = "Keeps the link to your Mac open"
@@ -106,7 +101,7 @@ object Notifier {
     fun outcome(ctx: Context, item: FeedItem) {
         val id = outcomeId(item.seq)
         // A short alert, not the conclusion itself: the details are one tap away in the chat.
-        val body = item.needs?.takeIf { it.isNotBlank() }?.let { "Needs you: $it" } ?: "Done — nothing more needed from you."
+        val body = item.needs?.takeIf { it.isNotBlank() }?.let { "Left for you: $it" } ?: "Done — nothing more needed from you."
         val n = NotificationCompat.Builder(ctx, CHANNEL_OUTCOMES)
             .setSmallIcon(R.drawable.ic_stat_peersflow)
             .setContentTitle("${item.peerName} · ${item.title}")
@@ -121,38 +116,9 @@ object Notifier {
         post(ctx, id, n)
     }
 
-    fun needsYou(ctx: Context, item: FeedItem) {
-        val id = needsYouId(item.seq)
-        val question = item.questions.firstOrNull()
-        val text = question?.question ?: item.needs ?: item.title
-        val b = NotificationCompat.Builder(ctx, CHANNEL_NEEDS_YOU)
-            .setSmallIcon(R.drawable.ic_stat_peersflow)
-            .setContentTitle("${item.peerName} needs you")
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVibrate(NEEDS_YOU_VIBRATION)
-            .setAutoCancel(true)
-            .setGroup(GROUP_NEEDS_YOU)
-            .setContentIntent(openApp(ctx, item.conversationId, id))
-        question?.options.orEmpty().take(MAX_ANSWER_CHIPS).forEachIndexed { i, opt ->
-            val answer = Intent(ctx, ConnectionService::class.java)
-                .setAction(ConnectionService.ACTION_ANSWER)
-                .putExtra(ConnectionService.EXTRA_CONVERSATION_ID, item.conversationId)
-                .putExtra(ConnectionService.EXTRA_QUESTION_ID, question?.id)
-                .putExtra(ConnectionService.EXTRA_TEXT, opt.label)
-                .putExtra(ConnectionService.EXTRA_NOTIFICATION_ID, id)
-            // Distinct request code per chip, or FLAG_UPDATE_CURRENT would fold them into one PendingIntent.
-            b.addAction(0, opt.label, serviceIntent(ctx, id * 4 + i + 1, answer))
-        }
-        b.addAction(0, "Open", openApp(ctx, item.conversationId, id))
-        post(ctx, id, b.build())
-    }
-
     fun appNotice(ctx: Context, n: MobileNotification) {
         val id = appNoticeId(n.id)
-        val channel = if (n.level == "error" || n.level == "warn" || n.level == "warning") CHANNEL_NEEDS_YOU else CHANNEL_OUTCOMES
+        val channel = if (n.level == "error" || n.level == "warn" || n.level == "warning") CHANNEL_ALERTS else CHANNEL_OUTCOMES
         val title = n.peerName?.let { "$it · ${n.title}" } ?: n.title
         val b = NotificationCompat.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_stat_peersflow)
@@ -178,7 +144,7 @@ object Notifier {
 
     fun offlineReminder(ctx: Context, count: Int, since: Long) {
         val text = NotificationText.offlineText(count, since)
-        val n = NotificationCompat.Builder(ctx, CHANNEL_NEEDS_YOU)
+        val n = NotificationCompat.Builder(ctx, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_stat_peersflow)
             .setContentTitle("Mac is still off")
             .setContentText(text)
@@ -206,7 +172,8 @@ object Notifier {
     }
 
     private const val FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-    private const val MAX_ANSWER_CHIPS = 3
+    /** The old question channel; deleted on start so it leaves the phone's settings. */
+    private const val LEGACY_CHANNEL = "needs-you"
 
     private fun openApp(ctx: Context, conversationId: String?, requestCode: Int): PendingIntent? {
         val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return null
@@ -214,7 +181,4 @@ object Notifier {
         if (conversationId != null) launch.putExtra(EXTRA_CONVERSATION_ID, conversationId)
         return PendingIntent.getActivity(ctx, requestCode, launch, FLAGS)
     }
-
-    private fun serviceIntent(ctx: Context, requestCode: Int, intent: Intent): PendingIntent =
-        PendingIntent.getForegroundService(ctx, requestCode, intent, FLAGS)
 }

@@ -3,6 +3,7 @@ import type { NotificationsSnapshot, UserNotification } from './notifications'; 
 import type { ServiceActionResult, ServicesMode, ServicesSnapshot } from './services';   // type-only, cycle is fine
 import type { HookGuardsSnapshot } from './hookguards';   // type-only, cycle is fine
 import type { MobileApi } from './mobile';   // type-only, cycle is fine
+import type { ChatOpenReport, RendererStallReport } from './chat-open';   // type-only
 
 export type AgentProvider = 'claude' | 'codex';
 
@@ -781,6 +782,10 @@ export interface AgentsFlowApi {
   getPerfSnapshot: () => Promise<PerfSnapshot>;
   // The rolling history (≈1 h at 5 s) behind the Timeline charts.
   getPerfHistory: () => Promise<PerfHistory>;
+  // Fire-and-forget reports the main process logs (shared/chat-open.ts). Optional:
+  // the browser mock and an older preload simply lack them.
+  reportChatOpen?: (report: ChatOpenReport) => void;
+  reportRendererStall?: (report: RendererStallReport) => void;
   // Freezes what the Performance view is showing into files a spawned agent can
   // read: a markdown digest of the chosen window + the raw samples as JSON.
   savePerfReport: (rangeMin: number) => Promise<PerfReportResult>;

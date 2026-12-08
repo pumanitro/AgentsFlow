@@ -1,6 +1,11 @@
 package com.peersflow.mobile.ui.main
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,7 +71,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.layout.size
 
 @Composable
-fun ChatScreen(vm: ChatViewModel, onBack: () -> Unit) {
+fun ChatScreen(vm: ChatViewModel, onBack: () -> Unit, onNewChat: (peerId: String?, model: String?) -> Unit = { _, _ -> }) {
     val state by vm.state.collectAsStateWithLifecycle()
     ChatContent(
         state = state,
@@ -83,9 +88,10 @@ fun ChatScreen(vm: ChatViewModel, onBack: () -> Unit) {
                 onStop = vm::stop,
                 onDone = vm::done,
                 onReopen = vm::reopen,
+                onAddImages = vm::addImages,
+                onRemoveImage = vm::removeImage,
+                onImageError = vm::imageError,
             ),
-            onAnswer = { vm.answer(it, null) },
-            onQuickReply = vm::quickReply,
             onLoadOlder = vm::loadOlder,
             onToggleThinking = vm::toggleThinking,
             onToggleTool = vm::toggleTool,
@@ -93,14 +99,15 @@ fun ChatScreen(vm: ChatViewModel, onBack: () -> Unit) {
             onToastDismissed = vm::dismissToast,
             onRetryPending = vm::retryPending,
             onDeletePending = vm::deletePending,
+            // A chat keeps its agent and model for life: another pick means a new chat, preset to this one.
+            onNewChat = { onNewChat(vm.state.value.detail?.summary?.peerId, vm.state.value.detail?.summary?.model) },
+            onPickModel = vm::changeModel,
         ),
     )
 }
 
 internal class ChatActions(
     val composer: ComposerActions,
-    val onAnswer: (com.peersflow.mobile.wire.QuestionOption?) -> Unit,
-    val onQuickReply: (String) -> Unit,
     val onLoadOlder: () -> Unit,
     val onToggleThinking: () -> Unit,
     val onToggleTool: (String) -> Unit,
@@ -108,6 +115,10 @@ internal class ChatActions(
     val onToastDismissed: () -> Unit,
     val onRetryPending: (String) -> Unit = {},
     val onDeletePending: (String) -> Unit = {},
+    /** Menu "New chat with <agent>": opens New chat preset to this chat's agent and model. */
+    val onNewChat: () -> Unit = {},
+    /** Model chip pick: switch this chat's model ("" = Default). */
+    val onPickModel: (String) -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +126,11 @@ internal class ChatActions(
 internal fun ChatContent(state: ChatUiState, onBack: () -> Unit, actions: ChatActions) {
     val snackbar = remember { SnackbarHostState() }
     val focus = remember { FocusRequester() }
+    var modelSheet by remember { mutableStateOf(false) }
+    if (modelSheet) {
+        ModelSheet(state.models, state.modelId, stringResource(R.string.model_sheet_note_chat),
+            onPick = { id -> modelSheet = false; actions.onPickModel(id) }, onDismiss = { modelSheet = false })
+    }
     LaunchedEffect(state.toast?.id) {
         val t = state.toast ?: return@LaunchedEffect
         val r = snackbar.showSnackbar(
@@ -127,21 +143,20 @@ internal fun ChatContent(state: ChatUiState, onBack: () -> Unit, actions: ChatAc
 
     Scaffold(
         containerColor = UiColors.bg,
-        topBar = { ChatTopBar(state, onBack, actions) },
+        topBar = {
+            Column {
+                ChatTopBar(state, onBack, actions)
+                HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
+            }
+        },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             Column {
                 HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
-                if (state.showNeedsCard) {
-                    NeedsYouCard(state.needsText, state.chips, enabled = !state.sending, onChip = { chip ->
-                        when (chip.kind) {
-                            NeedsChipKind.OPTION -> actions.onAnswer(chip.option)
-                            NeedsChipKind.QUICK -> actions.onQuickReply(chip.label)
-                            NeedsChipKind.OTHER -> runCatching { focus.requestFocus() }
-                        }
-                    })
-                }
-                Composer(state, actions.composer, focus)
+                Composer(state, actions.composer, focus, info = {
+                    ToolChip(state.modelLabel, "chat_model_chip", onClick = { modelSheet = true },
+                        clickLabel = stringResource(R.string.model_pick))
+                })
             }
         },
     ) { padding ->
@@ -149,7 +164,7 @@ internal fun ChatContent(state: ChatUiState, onBack: () -> Unit, actions: ChatAc
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun ChatTopBar(state: ChatUiState, onBack: () -> Unit, actions: ChatActions) {
     var menu by remember { mutableStateOf(false) }
@@ -170,7 +185,11 @@ private fun ChatTopBar(state: ChatUiState, onBack: () -> Unit, actions: ChatActi
         )
     }
     val s = state.detail?.summary
+    val agent = s?.peerName.orEmpty()
+    // Two lines need ~40 sp plus padding; large font scales grow the bar instead of clipping the dot.
+    val barHeight = maxOf(64.dp, with(LocalDensity.current) { 40.sp.toDp() } + 20.dp)
     TopAppBar(
+        expandedHeight = barHeight,
         colors = TopAppBarDefaults.topAppBarColors(containerColor = UiColors.bg, titleContentColor = UiColors.onBg),
         navigationIcon = {
             IconButton(onClick = onBack) {
@@ -179,40 +198,54 @@ private fun ChatTopBar(state: ChatUiState, onBack: () -> Unit, actions: ChatActi
         },
         title = {
             Column {
-                Text(
-                    (s?.peerName ?: "").uppercase(Locale.getDefault()),
-                    fontSize = 11.sp, color = UiColors.subtle, fontWeight = FontWeight.Bold, maxLines = 1,
-                )
-                Text(s?.title ?: "", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val dot = dotStyle(state.state, state.pinned)
-                    StatusDot(dot.color, dot.pulse, size = 8.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        state.detail?.job?.detail?.takeIf { it.isNotBlank() } ?: s?.detail ?: state.state,
-                        fontSize = 12.sp, color = UiColors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+                // Facts, not choices: dot · agent · state word. The agent is plain text — it never changes.
+                if (agent.isNotBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val dot = dotStyle(state.state, state.pinned)
+                        StatusDot(dot.color, dot.pulse, Modifier.testTag("chat_state_dot"), size = 8.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            agent, color = UiColors.onBg, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false).testTag("chat_agent"),
+                        )
+                        Text(" · ", color = UiColors.muted, fontSize = 12.sp, lineHeight = 18.sp)
+                        Text(
+                            stringResource(stateWordRes(state.state, state.pinned)), color = stateWordColor(state.state, state.pinned),
+                            fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false,
+                            modifier = Modifier.testTag("chat_state"),
+                        )
+                    }
                 }
+                Text(
+                    s?.title ?: "", fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("chat_title"),
+                )
             }
         },
         actions = {
-            if (state.isLive) {
-                IconButton(onClick = { confirm = "stop" }, modifier = Modifier.testTag("chat_stop")) {
+            when (state.topAction) {
+                TopAction.STOP -> IconButton(onClick = { confirm = "stop" }, modifier = Modifier.testTag("chat_stop")) {
                     Icon(Icons.Filled.Stop, stringResource(R.string.chat_stop), tint = UiColors.err)
                 }
-            }
-            if (state.pinned) {
-                IconButton(onClick = { confirm = "done" }, modifier = Modifier.testTag("chat_done")) {
+                TopAction.DONE -> IconButton(onClick = { confirm = "done" }, modifier = Modifier.testTag("chat_done")) {
                     Icon(Icons.Filled.Check, stringResource(R.string.chat_mark_done), tint = UiColors.ok)
                 }
-            } else {
-                IconButton(onClick = { confirm = "reopen" }, modifier = Modifier.testTag("chat_done")) {
+                TopAction.REOPEN -> IconButton(onClick = { confirm = "reopen" }, modifier = Modifier.testTag("chat_done")) {
                     Icon(Icons.Outlined.Replay, stringResource(R.string.chat_reopen), tint = UiColors.onBg)
                 }
             }
             Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.chat_more), tint = UiColors.onBg) }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = UiColors.surface) {
+                IconButton(onClick = { menu = true }, modifier = Modifier.testTag("chat_more")) {
+                    Icon(Icons.Filled.MoreVert, stringResource(R.string.chat_more), tint = UiColors.onBg)
+                }
+                DropdownMenu(
+                    expanded = menu, onDismissRequest = { menu = false },
+                    containerColor = UiColors.surface, border = BorderStroke(1.5.dp, UiColors.outline),
+                    // The menu is its own window: export the row tags there too.
+                    modifier = Modifier.semantics { testTagsAsResourceId = true },
+                ) {
+                    val row = Modifier.heightIn(min = 48.dp)
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.chat_show_thinking), color = UiColors.onBg) },
                         trailingIcon = {
@@ -220,22 +253,27 @@ private fun ChatTopBar(state: ChatUiState, onBack: () -> Unit, actions: ChatActi
                                 colors = CheckboxDefaults.colors(checkedColor = UiColors.primary, uncheckedColor = UiColors.outline))
                         },
                         onClick = { actions.onToggleThinking(); menu = false },
+                        modifier = row.testTag("chat_menu_thinking"),
                     )
-                    if (state.pinned) {
+                    if (agent.isNotBlank()) {
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_mark_done), color = UiColors.onBg) },
-                            onClick = { confirm = "done"; menu = false },
-                        )
-                    } else {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_reopen), color = UiColors.onBg) },
-                            onClick = { confirm = "reopen"; menu = false },
+                            text = { Text(stringResource(R.string.chat_new_with, agent), color = UiColors.onBg) },
+                            onClick = { menu = false; actions.onNewChat() },
+                            modifier = row.testTag("chat_menu_new_chat"),
                         )
                     }
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_stop), color = UiColors.err) },
-                        onClick = { confirm = "stop"; menu = false },
+                        text = { Text(stringResource(if (state.pinned) R.string.chat_mark_done else R.string.chat_reopen), color = UiColors.onBg) },
+                        onClick = { confirm = if (state.pinned) "done" else "reopen"; menu = false },
+                        modifier = row.testTag("chat_menu_done"),
                     )
+                    if (state.isLive) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_stop), color = UiColors.err) },
+                            onClick = { confirm = "stop"; menu = false },
+                            modifier = row.testTag("chat_menu_stop"),
+                        )
+                    }
                 }
             }
         },
@@ -322,6 +360,14 @@ private fun ChatPreview() = UiMainTheme {
     }
 }
 
+@Preview(widthDp = 360, heightDp = 760)
+@Composable
+private fun ChatIdlePreview() = UiMainTheme {
+    Box(Modifier.background(UiColors.bg)) {
+        ChatContent(PreviewData.idleChatState, {}, PreviewData.noChatActions)
+    }
+}
+
 @Preview(widthDp = 360, heightDp = 300)
 @Composable
 private fun ChatOfflinePreview() = UiMainTheme {
@@ -341,7 +387,8 @@ private fun ChatOfflinePreview() = UiMainTheme {
 private fun PendingBubble(p: PendingMsg, onRetry: () -> Unit, onDelete: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalAlignment = Alignment.End) {
         Text(
-            p.text, color = UiColors.onBg, fontSize = 15.sp,
+            listOfNotNull(p.images.size.takeIf { it > 0 }?.let { if (it == 1) "📷 1 photo" else "📷 $it photos" }, p.text.ifBlank { null })
+                .joinToString("\n"), color = UiColors.onBg, fontSize = 15.sp,
             modifier = Modifier.background(UiColors.surfaceVariant, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp).alpha(if (p.status == PendingMsg.Status.SENDING) 0.7f else 1f),
         )

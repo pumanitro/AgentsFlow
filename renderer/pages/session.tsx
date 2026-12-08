@@ -14,6 +14,7 @@ import ShellArea, { appendShell, ShellNode } from '../components/ShellArea';
 import PaneErrorBoundary from '../components/PaneErrorBoundary';
 import NotificationBell from '../components/notifications/NotificationBell';
 import paneLoading from '../components/PaneLoading';
+import { PANE_REVEAL_INITIAL, PaneReveal, fileEditorMounted, nextPaneReveal } from '../../shared/pane-reveal';
 
 const CodexChat = dynamic(() => import('../components/CodexChat'), { ssr: false, loading: paneLoading('Codex') });
 const Terminal = dynamic(() => import('../components/Terminal'), { ssr: false, loading: paneLoading('terminal') });
@@ -300,6 +301,11 @@ export default function SessionPage() {
 
   const backHint = useBackNavKeys(goBack);
 
+  // Build the file editor only once its pane was really shown for this chat:
+  // a hidden editor loading behind the terminal steals the UI thread on open.
+  const [paneReveal, setPaneReveal] = useState<PaneReveal>(PANE_REVEAL_INITIAL);
+  useEffect(() => { setPaneReveal((p) => nextPaneReveal(p, id ?? null, rightPane)); }, [id, rightPane]);
+
   if (!id) return null;
 
   return (
@@ -554,9 +560,11 @@ export default function SessionPage() {
 
           <div className={`absolute inset-0 ${rightPane === 'file' ? 'visible' : 'invisible'}`}>
             {openFile ? (
-              <PaneErrorBoundary key={openFile} label="Editor">
-                <FileEditor filePath={openFile} baseDir={conv?.directoryPath} autoFocus={rightPane === 'file'} gotoLine={gotoLine?.line} gotoNonce={gotoLine?.nonce} />
-              </PaneErrorBoundary>
+              fileEditorMounted(paneReveal, id ?? null, rightPane) ? (
+                <PaneErrorBoundary key={openFile} label="Editor">
+                  <FileEditor filePath={openFile} baseDir={conv?.directoryPath} autoFocus={rightPane === 'file'} gotoLine={gotoLine?.line} gotoNonce={gotoLine?.nonce} />
+                </PaneErrorBoundary>
+              ) : null
             ) : (
               <div className="absolute inset-0 flex items-center justify-center text-muted text-sm">
                 Click a file in the sidebar to open it

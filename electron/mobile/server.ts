@@ -20,7 +20,8 @@ export function badRequest(msg: string): HttpError {
   return new HttpError(400, 'bad_request', msg);
 }
 
-const BODY_LIMIT = 256 * 1024;
+// Large enough for a reply carrying a few phone photos (base64, downscaled on the phone).
+const BODY_LIMIT = 24 * 1024 * 1024;
 const PAIR_LIMIT = 5;
 const PAIR_WINDOW_MS = 60_000;
 const EVENTS_PATH = `${MOBILE_API_PREFIX}/events`;

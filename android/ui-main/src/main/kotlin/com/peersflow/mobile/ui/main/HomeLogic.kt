@@ -4,7 +4,7 @@ import com.peersflow.mobile.wire.ConvStates
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.PeerSummary
 
-enum class HomeFilter { ALL, NEEDS, WORKING, DONE }
+enum class HomeFilter { ALL, WORKING, DONE }
 
 /** One list row: a conversation plus the delegated conversations nested under it. */
 data class ConvRow(val summary: ConversationSummary, val children: List<ConversationSummary> = emptyList())
@@ -19,7 +19,6 @@ object HomeLogic {
 
     fun matches(c: ConversationSummary, filter: HomeFilter): Boolean = when (filter) {
         HomeFilter.ALL -> true
-        HomeFilter.NEEDS -> c.needsYou
         HomeFilter.WORKING -> c.state == ConvStates.WORKING || c.state == ConvStates.STARTING
         HomeFilter.DONE -> c.state == ConvStates.DONE || c.state == ConvStates.FAILED || !c.pinned
     }

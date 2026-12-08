@@ -35,6 +35,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -64,7 +65,7 @@ import com.peersflow.mobile.wire.ConversationSummary
 import java.util.Locale
 
 @Composable
-fun HomeScreen(vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> Unit, onOutcomes: () -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> Unit, onOutcomes: () -> Unit, onSettings: () -> Unit, onNewChat: () -> Unit = {}) {
     val state by vm.state.collectAsStateWithLifecycle()
     HomeContent(
         state = state,
@@ -72,6 +73,7 @@ fun HomeScreen(vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> 
         onHiLisa = onHiLisa,
         onOutcomes = onOutcomes,
         onSettings = onSettings,
+        onNewChat = onNewChat,
         onTapStatus = vm::onTapStatus,
         onRefresh = vm::refresh,
         onFilter = vm::setFilter,
@@ -98,6 +100,7 @@ internal fun HomeContent(
     onRetargetOutbox: (String, String) -> Unit,
     onBannerShown: () -> Unit = {},
     onErrorShown: () -> Unit = {},
+    onNewChat: () -> Unit = {},
 ) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(state.banner) {
@@ -137,6 +140,9 @@ internal fun HomeContent(
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = UiColors.bg, titleContentColor = UiColors.onBg),
                     actions = {
+                        IconButton(onClick = onNewChat, modifier = Modifier.testTag("home_new_chat")) {
+                            Icon(Icons.Filled.Add, stringResource(R.string.home_new_chat), tint = UiColors.onBg)
+                        }
                         IconButton(onClick = onSettings, modifier = Modifier.testTag("home_settings")) {
                             Icon(Icons.Outlined.Settings, stringResource(R.string.home_settings), tint = UiColors.onBg)
                         }
@@ -182,7 +188,6 @@ private fun FilterRow(selected: HomeFilter, counts: Map<HomeFilter, Int>, onFilt
         HomeFilter.entries.forEach { f ->
             val (label, tag) = when (f) {
                 HomeFilter.ALL -> R.string.filter_all to "home_filter_all"
-                HomeFilter.NEEDS -> R.string.filter_needs to "home_filter_needs"
                 HomeFilter.WORKING -> R.string.filter_working to "home_filter_working"
                 HomeFilter.DONE -> R.string.filter_done to "home_filter_done"
             }
@@ -317,10 +322,6 @@ internal fun ConversationRow(c: ConversationSummary, child: Boolean, onClick: ()
                 Text(c.detail, color = UiColors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        if (c.needsYou) {
-            Spacer(Modifier.width(8.dp))
-            Pill(stringResource(R.string.home_needs_you), UiColors.warn, filled = true)
-        }
     }
 }
 
@@ -407,7 +408,7 @@ private fun DividerPillRow(title: String, mod: Modifier) {
     }
 }
 
-/** A conversation row in the desktop's shape: dot · provider glyph · bold peer, title below, needs-you chip, +N to-dos. */
+/** A conversation row in the desktop's shape: dot · provider glyph · bold peer, title below, +N to-dos. */
 @Composable
 private fun PinnedConvRow(c: ConversationSummary, todoCount: Int, child: Boolean, onClick: () -> Unit) {
     val dot = dotStyle(c.state, c.pinned || child)
@@ -429,7 +430,6 @@ private fun PinnedConvRow(c: ConversationSummary, todoCount: Int, child: Boolean
             }
             Text(c.title.ifBlank { c.id }, color = UiColors.onBg, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (c.needsYou) { Spacer(Modifier.width(8.dp)); Pill(stringResource(R.string.home_needs_you), UiColors.warn, filled = false) }
         if (todoCount > 0) { Spacer(Modifier.width(8.dp)); Text("+ $todoCount", color = UiColors.muted, fontSize = 13.sp) }
     }
 }

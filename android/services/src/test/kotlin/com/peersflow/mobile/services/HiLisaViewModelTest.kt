@@ -6,6 +6,7 @@ import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.PeerSummary
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.Session
+import com.peersflow.mobile.wire.VoicePrefs
 import com.peersflow.mobile.wire.fakes.FakeServerStatus
 import com.peersflow.mobile.wire.fakes.FakeVoiceEngine
 import com.peersflow.mobile.wire.fakes.InMemoryConversationRepository
@@ -31,7 +32,7 @@ private class RecordingRepository(
     val inner: InMemoryConversationRepository,
     var result: SendResult = SendResult.Sent("fake"),
 ) : ConversationRepository by inner {
-    data class StartChat(val peerId: String, val prompt: String, val kind: String, val spokenAt: String?, val source: String)
+    data class StartChat(val peerId: String, val prompt: String, val kind: String, val spokenAt: String?, val source: String, val model: String? = null)
     data class Send(val id: String, val text: String, val source: String)
 
     val starts = mutableListOf<StartChat>()
@@ -42,7 +43,13 @@ private class RecordingRepository(
         return result
     }
 
-    override suspend fun send(id: String, text: String, source: String): SendResult {
+    // `by inner` would forward the 6-argument overload straight to inner, bypassing the record above.
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?): SendResult {
+        starts += StartChat(peerId, prompt, kind, spokenAt, source, model)
+        return result
+    }
+
+    override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
         sends += Send(id, text, source)
         return result
     }
@@ -185,5 +192,107 @@ class HiLisaViewModelTest {
         runCurrent()
         assertEquals(Phase.Typing(""), vm.state.value.phase)
         assertNotNull(vm.state.value.notice)
+    }
+
+    @Test fun defaultTargetIsLisa() = runTest(dispatcher) {
+        val vm = vm()
+        vm.start(typed = "x")
+        runCurrent()
+        assertEquals(Target.NewChat(lisa.id, "LISA"), vm.state.value.target)
+        assertEquals(listOf(other, lisa), vm.state.value.peers)
+    }
+
+    @Test fun settingsVoicePeerWins() = runTest(dispatcher) {
+        val vm = vm(InMemorySessionStore(paired, VoicePrefs(voicePeerId = other.id)))
+        vm.start(typed = "x")
+        runCurrent()
+        assertEquals(Target.NewChat(other.id, "Atlas"), vm.state.value.target)
+    }
+
+    @Test fun pickPeerChangesTargetAndDoneMessageButNotTheSavedDefault() = runTest(dispatcher) {
+        val store = InMemorySessionStore(paired)
+        val vm = vm(store)
+        vm.start(typed = "ship it")
+        runCurrent()
+        vm.pickPeer(other.id)
+        assertEquals(Target.NewChat(other.id, "Atlas"), vm.state.value.target)
+        vm.send("ship it")
+        runCurrent()
+        assertEquals(other.id, repo.starts.single().peerId)
+        assertEquals("Atlas is on it · new chat", (vm.state.value.phase as Phase.Done).message)
+        assertEquals(null, store.prefs.value.voicePeerId)
+    }
+
+    @Test fun pickPeerReplacesContinueTarget() = runTest(dispatcher) {
+        inner.summaryList.value = listOf(summary("c-voice", "voice", "working"))
+        val vm = vm()
+        vm.start(typed = "x")
+        runCurrent()
+        vm.toggleContinue()
+        assertTrue(vm.state.value.target is Target.Continue)
+        vm.pickPeer(other.id)
+        assertEquals(Target.NewChat(other.id, "Atlas"), vm.state.value.target)
+    }
+
+    @Test fun pickPeerDuringCountdownCancelsIt() = runTest(dispatcher) {
+        val vm = vm()
+        vm.start()
+        runCurrent()
+        vm.tapToStop()
+        runCurrent()
+        assertTrue(vm.state.value.phase is Phase.Confirm)
+        vm.pickPeer(other.id)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(Phase.Typing("fake transcript"), vm.state.value.phase)
+        assertTrue(repo.starts.isEmpty())
+    }
+
+    @Test fun pickModelDuringCountdownCancelsItAndSavesChatModel() = runTest(dispatcher) {
+        val store = InMemorySessionStore(paired)
+        val vm = vm(store)
+        vm.start()
+        runCurrent()
+        vm.tapToStop()
+        runCurrent()
+        vm.pickModel("opus")
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(Phase.Typing("fake transcript"), vm.state.value.phase)
+        assertTrue(repo.starts.isEmpty())
+        assertEquals("opus", vm.state.value.model)
+        assertEquals("opus", store.prefs.value.chatModel)
+    }
+
+    @Test fun sendPassesModelAndVoiceKind() = runTest(dispatcher) {
+        val vm = vm(InMemorySessionStore(paired, VoicePrefs(chatModel = "sonnet")))
+        vm.start(typed = "x")
+        runCurrent()
+        assertEquals("sonnet", vm.state.value.model)
+        vm.send("x")
+        runCurrent()
+        val call = repo.starts.single()
+        assertEquals("sonnet", call.model)
+        assertEquals("voice", call.kind)
+    }
+
+    @Test fun defaultModelSendsNull() = runTest(dispatcher) {
+        val vm = vm()
+        vm.start(typed = "x")
+        runCurrent()
+        vm.send("x")
+        runCurrent()
+        assertEquals(null, repo.starts.single().model)
+    }
+
+    @Test fun continueTargetSendsWithoutModel() = runTest(dispatcher) {
+        inner.summaryList.value = listOf(summary("c-voice", "voice", "working"))
+        val vm = vm()
+        vm.start(typed = "x")
+        runCurrent()
+        vm.pickModel("opus")
+        vm.toggleContinue()
+        vm.send("x")
+        runCurrent()
+        assertEquals(listOf(RecordingRepository.Send("c-voice", "x", "voice")), repo.sends)
+        assertTrue(repo.starts.isEmpty())
     }
 }

@@ -11,12 +11,17 @@ sealed interface ApiResult<out T> {
 enum class ConnectionState { UNPAIRED, ONLINE, APP_DOWN, MAC_OFF, PAUSED, UNAUTHORIZED }
 data class Session(val baseUrl: String, val token: String, val deviceId: String, val scopes: List<String>, val serverName: String, val sttKey: String?, val pairedAt: Long)
 data class VoicePrefs(val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false, val speakAlways: Boolean = false,
-  val quietFrom: Int? = null, val quietTo: Int? = null, val ttsVoice: String = "marin", val liveStt: Boolean = true)
+  val quietFrom: Int? = null, val quietTo: Int? = null, val ttsVoice: String = "marin", val liveStt: Boolean = true,
+  val chatModel: String = "")     // model alias last picked for a new chat on this phone; "" = Default
 
 interface ApiClient {
   /** Speech key from the Mac (null when none is set there). */
   suspend fun voiceKey(): ApiResult<String?> = ApiResult.Err("unsupported", "voice key not available")
   suspend fun pinned(): ApiResult<PinnedListResponse> = ApiResult.Err("unsupported", "pinned list not available")
+  /** Models offered for a new chat (GET /models); the first entry is the Mac's default (id ""). */
+  suspend fun models(): ApiResult<List<ModelOption>> = ApiResult.Err("unsupported", "model list not available")
+  /** Slash commands and skills of one agent (GET /peers/{id}/skills). */
+  suspend fun skills(peerId: String): ApiResult<List<SkillSummary>> = ApiResult.Err("unsupported", "skills not available")
   suspend fun pair(baseUrl: String, req: PairRequest): ApiResult<PairResponse>          // the only call made before a Session exists
   suspend fun ping(): ApiResult<Unit>
   suspend fun me(): ApiResult<MeResponse>
@@ -28,6 +33,8 @@ interface ApiClient {
   suspend fun reply(id: String, req: ReplyRequest): ApiResult<ReplyResponse>
   suspend fun answer(id: String, req: AnswerRequest): ApiResult<ReplyResponse>
   suspend fun stop(id: String): ApiResult<Unit>
+  /** POST /conversations/{id}/model — switch a running chat's model ("" = Default). */
+  suspend fun setModel(id: String, model: String): ApiResult<Unit> = ApiResult.Err("unavailable", "model switching is not supported")
   suspend fun done(id: String): ApiResult<Unit>
   suspend fun reopen(id: String): ApiResult<Unit>
   suspend fun spawn(req: SpawnConversationRequest): ApiResult<SpawnConversationResponse>
@@ -69,7 +76,7 @@ interface Outbox {
   suspend fun flush(): FlushReport                     // single-flight; createdAt order; stops at the first transport error
 }
 sealed interface SendResult {
-  data class Sent(val via: String?) : SendResult
+  data class Sent(val via: String?, val conversationId: String? = null) : SendResult   // conversationId: set by startChat when the Mac created the chat
   data class Queued(val outboxId: String) : SendResult
   object Duplicate : SendResult
   data class Failed(val message: String, val notRunning: Boolean = false) : SendResult
@@ -85,12 +92,21 @@ interface ConversationRepository {
   suspend fun loadOlder(id: String): Boolean
   fun open(id: String)
   fun close(id: String)          // subscribe/unsubscribe live updates for a chat
-  suspend fun send(id: String, text: String, source: String): SendResult
+  suspend fun send(id: String, text: String, source: String, images: List<ImageAttachment> = emptyList()): SendResult
   suspend fun answer(id: String, questionId: String?, text: String, source: String): SendResult
   suspend fun stop(id: String): SendResult
+  /** Switch a running chat's model ("" = Default). Sent on success; Failed carries the Mac's reason. */
+  suspend fun setModel(id: String, model: String): SendResult = SendResult.Failed("model switching is not supported")
   suspend fun done(id: String): SendResult
   suspend fun reopen(id: String): SendResult
   suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult
+  /** Models for the picker. Never empty: the Mac's list, else the cached one, else [ModelCatalog.FALLBACK]. */
+  suspend fun models(): List<ModelOption> = ModelCatalog.FALLBACK
+  /** Skills of one agent, cached per peer; empty when none are known. [force] = ask the Mac again now. */
+  suspend fun skills(peerId: String, force: Boolean = false): List<SkillSummary> = emptyList()
+  /** [startChat] with the model for the new chat (null or "" = the Mac's default model). */
+  suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?): SendResult =
+    startChat(peerId, prompt, kind, spokenAt, source)
 }
 interface OutcomesRepository {
   fun feed(): Flow<List<FeedItem>>

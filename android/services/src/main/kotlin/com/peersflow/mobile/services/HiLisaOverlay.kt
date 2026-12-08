@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -37,6 +39,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.peersflow.mobile.wire.ConnectionState
+import com.peersflow.mobile.wire.ModelCatalog
 import com.peersflow.mobile.wire.Palette
 import com.peersflow.mobile.wire.SendResult
 
@@ -95,11 +100,15 @@ fun HiLisaOverlay(vm: HiLisaViewModel, onClose: () -> Unit) {
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Header(st.source)
+                val agentName = (st.target as? Target.NewChat)?.peerName
+                Header(st.source, agentName)
+                if (st.target != null && st.phase !is Phase.Sending && st.phase !is Phase.Done && st.phase !is Phase.Error) {
+                    PickerRow(st, vm)
+                }
                 when (val p = st.phase) {
                     is Phase.Listening -> ListeningBody(p.partial, onTap = vm::tapToStop)
                     is Phase.Confirm -> ConfirmBody(p, st.canContinue, vm)
-                    is Phase.Typing -> TypingBody(p.text, st.notice, vm)
+                    is Phase.Typing -> TypingBody(p.text, st.notice, agentName, vm)
                     Phase.Sending -> SendingBody()
                     is Phase.Done -> DoneBody(p, vm, onClose)
                     is Phase.Error -> ErrorBody(p.msg, onClose)
@@ -111,9 +120,9 @@ fun HiLisaOverlay(vm: HiLisaViewModel, onClose: () -> Unit) {
 }
 
 @Composable
-private fun Header(source: String) {
+private fun Header(source: String, agentName: String?) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Hi LISA", color = OnBg, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text("Hi ${agentName ?: "LISA"}", color = OnBg, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
         Text(
             sourceLabel(source),
             color = OnBg,
@@ -122,6 +131,70 @@ private fun Header(source: String) {
                 .border(1.dp, Outline, RoundedCornerShape(50))
                 .background(SurfaceVar, RoundedCornerShape(50))
                 .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/** `to: <agent> v` and `<model> v` chips; the model chip hides while the target is "continue last voice chat". */
+@Composable
+private fun PickerRow(st: HiLisaUiState, vm: HiLisaViewModel) {
+    val target = st.target
+    val agentLabel = when (target) {
+        is Target.NewChat -> target.peerName
+        is Target.Continue -> target.title
+        null -> ""
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f, fill = false)) {
+            var open by remember { mutableStateOf(false) }
+            Chip("to: $agentLabel \u25BE", "hilisa_agent") { open = true }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.background(SurfaceC)) {
+                st.peers.forEach { peer ->
+                    DropdownMenuItem(
+                        text = { Text(peer.name, color = OnBg, fontSize = 16.sp) },
+                        onClick = { open = false; vm.pickPeer(peer.id) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("hilisa_agent_option_${peer.id}"),
+                    )
+                }
+            }
+        }
+        if (target !is Target.Continue) {
+            Box {
+                var open by remember { mutableStateOf(false) }
+                Chip("${ModelCatalog.label(st.models, st.model)} \u25BE", "hilisa_model") { open = true }
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.background(SurfaceC)) {
+                    st.models.forEach { m ->
+                        DropdownMenuItem(
+                            text = { Text(m.label, color = OnBg, fontSize = 16.sp, fontWeight = if (m.id == st.model) FontWeight.Bold else FontWeight.Normal) },
+                            onClick = { open = false; vm.pickModel(m.id) },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("hilisa_model_option_${m.id.ifEmpty { "default" }}"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Chip(label: String, tag: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = OnBg,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier
+                .border(BorderStroke(1.5.dp, Outline), RoundedCornerShape(50))
+                .background(SurfaceVar, RoundedCornerShape(50))
+                .padding(horizontal = 14.dp, vertical = 8.dp),
         )
     }
 }
@@ -223,14 +296,14 @@ private fun ConfirmBody(p: Phase.Confirm, canContinue: Boolean, vm: HiLisaViewMo
 }
 
 @Composable
-private fun TypingBody(text: String, notice: String?, vm: HiLisaViewModel) {
+private fun TypingBody(text: String, notice: String?, agentName: String?, vm: HiLisaViewModel) {
     if (notice != null) Text(notice, color = Warn, fontSize = 14.sp)
     OutlinedTextField(
         value = text,
         onValueChange = vm::updateTyping,
         minLines = 3,
         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 18.sp, color = OnBg),
-        placeholder = { Text("Type what LISA should do", color = Muted) },
+        placeholder = { Text("Type what ${agentName ?: "LISA"} should do", color = Muted) },
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = Primary,
             unfocusedBorderColor = Outline,

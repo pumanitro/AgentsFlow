@@ -147,6 +147,16 @@ def main(argv):
         hit = next((v for n in root.iter('node') for v in (n.get('text') or '', n.get('content-desc') or '') if v and rx.search(v)), None)
         print(hit if hit else 'false')
         return 0 if hit else 1
+    elif cmd == 'tap-text':
+        # Fallback for nodes whose test tags are not exported (e.g. ModalBottomSheet windows):
+        # taps the first node whose exact text or content-desc matches the regex.
+        rx = re.compile('^(?:' + args[0] + ')$')
+        root = ET.fromstring(dump_xml())
+        n = next((n for n in root.iter('node') if rx.search(n.get('text') or '') or rx.search(n.get('content-desc') or '')), None)
+        if n is None:
+            print(f'{args[0]}: no node with that text', file=sys.stderr)
+            return 1
+        tap_node(n)
     elif cmd == 'count':
         prefix = args[0]
         root = ET.fromstring(dump_xml())

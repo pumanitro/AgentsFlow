@@ -37,7 +37,7 @@ data class MessageEntity(
     val json: String,
 )
 
-/** One outcome / needs-you feed item; `json` is the `FeedItem`. `seenAt` is null until the user saw it. */
+/** One outcome feed item; `json` is the `FeedItem`. `seenAt` is null until the user saw it. */
 @Entity(tableName = "feed")
 data class FeedEntity(
     @PrimaryKey val seq: Long,

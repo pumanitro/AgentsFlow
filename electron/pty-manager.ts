@@ -14,6 +14,7 @@ import { launcherExitReason } from './connect-session';
 import { allowReattach, findChatExit, LEFT_CHAT_GRACE_MS, type ScreenWatch } from './attach-guard';
 import { liveWorkOf } from './pty-busy';
 import { getRemoteHosts } from './remote/remote-hosts';
+import { approvePeerApiKey } from './peer-provider-env';
 
 // Re-exported so the PTY layer stays the single import site for terminal argv,
 // while the builder itself lives in a module that pulls in neither `electron`
@@ -619,6 +620,8 @@ async function attachResume(opts: {
       console.log(`[agentsflow][pty] spawning ${label}`, { bin, host: opts.host, remoteArgs: redactResumeArgs(remoteArgs), launcher: opts.launcher, remoteCwd: opts.remoteCwd, cols: opts.cols, rows: opts.rows });
     } else {
       console.log(`[agentsflow][pty] spawning ${label}`, { bin, args: redactResumeArgs(args), cwd, cols: opts.cols, rows: opts.rows });
+      // A provider-routed peer's key would otherwise stop the chat on an approval prompt.
+      if (!isCodex) approvePeerApiKey([cwd]);
     }
     if (!(await ensurePtyCapacity(opts.win, opts.channelId, label))) return '';
     let pty: IPty;

@@ -28,7 +28,7 @@ export const CONTRACT_STOP_LABEL = 'Stop keeping alive';
 export const CONTRACT_STOP_HINT = 'Sets this chat back to Once — the Keeper leaves it alone from now on.';
 
 // Row badges driven by `conv.keeper` (KeeperConvState.stalled / keptAlive).
-export const KEEPER_STALLED_LABEL = 'stalled · needs you';
+export const KEEPER_STALLED_LABEL = 'stalled';
 export const KEEPER_KEPT_ALIVE_LABEL = 'kept alive';
 
 // A translucent fill of one of the hex colours above ("#rrggbb" + alpha byte),

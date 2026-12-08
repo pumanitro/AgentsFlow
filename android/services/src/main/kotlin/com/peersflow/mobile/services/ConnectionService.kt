@@ -14,7 +14,6 @@ import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.FeedItem
 import com.peersflow.mobile.wire.FlushReport
 import com.peersflow.mobile.wire.ServerEvent
-import com.peersflow.mobile.wire.Sources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -39,15 +38,11 @@ class ConnectionService : LifecycleService() {
         const val ACTION_START = P + "START"
         const val ACTION_STOP = P + "STOP"
         const val ACTION_KICK = P + "KICK"
-        const val ACTION_ANSWER = P + "ANSWER"
         const val ACTION_REPLAY = P + "REPLAY"
 
         const val EXTRA_REASON = "reason"
         const val EXTRA_CONVERSATION_ID = "conversationId"
-        const val EXTRA_QUESTION_ID = "questionId"
-        const val EXTRA_TEXT = "text"
         const val EXTRA_SEQ = "seq"
-        const val EXTRA_NOTIFICATION_ID = "notificationId"
 
         const val NOTIF_ID_CONNECTION = Notifier.NOTIF_ID_CONNECTION
 
@@ -111,19 +106,6 @@ class ConnectionService : LifecycleService() {
                 stopSelf()
             }
             ACTION_KICK -> d.events.kick(intent.getStringExtra(EXTRA_REASON) ?: "service")
-            ACTION_ANSWER -> {
-                val cid = intent.getStringExtra(EXTRA_CONVERSATION_ID)
-                val text = intent.getStringExtra(EXTRA_TEXT)
-                val qid = intent.getStringExtra(EXTRA_QUESTION_ID)
-                val nid = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                if (cid != null && text != null) {
-                    oneShot {
-                        val r = runCatching { d.repo.answer(cid, qid, text, Sources.PHONE) }
-                        Log.i(TAG, "answer from notification: ${r.getOrNull() ?: r.exceptionOrNull()}")
-                        if (nid >= 0) Notifier.cancel(this, nid)
-                    }
-                }
-            }
             ACTION_REPLAY -> {
                 val seq = intent.getLongExtra(EXTRA_SEQ, -1L)
                 if (seq >= 0) {
@@ -230,7 +212,6 @@ class ConnectionService : LifecycleService() {
                 if (QuietHours.isStaleFeed(item.at, System.currentTimeMillis())) return
                 speakQueue.trySend(item)
             }
-            "needs-you" -> Notifier.needsYou(this, item)
             else -> Unit
         }
     }

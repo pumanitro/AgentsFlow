@@ -1,0 +1,10 @@
+user | [Image #1] [Image #2] Photo test 8K: what text is written in each image?
+
+I attached 2 images; each [Image #n] marker in the text above shows where that image belongs. The images are available at these absolute paths:
+[Image #1] /Users/iij/.claude/jobs/106e55f3/tmp/pf-mobile-userdata/pasted-images/2026-11-22/phone1-0dd4dc18c619.jpg
+[Image #2] /Users/iij/.claude/jobs/106e55f3/tmp/pf-mobile-userdata/pasted-images/2026-11-22/phone2-0dd4dc18c619.jpg
+assistant | Image 1 says "PHOTO A" on blue, and image 2 says "PHOTO B" on red. This time the two images are different.
+
+Done, nothing left to do.
+
+<spoken>Test done.</spoken>

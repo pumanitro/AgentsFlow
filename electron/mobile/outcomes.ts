@@ -1,10 +1,10 @@
 // Outcome feed for the mobile gateway: what a finished turn said (D11
-// `<spoken>` / `<needs>` tags, or a plain-text fallback), and the moment a
-// chat starts needing an answer. Pure + synchronous fs; no electron import.
+// `<spoken>` / `<needs>` tags, or a plain-text fallback). A chat that starts
+// waiting for an answer adds nothing to the feed. Pure + synchronous fs; no electron import.
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Conversation } from '../../shared/types';
-import type { ConversationSummary, FeedItem, JobSlice, MobileConvState, NeedsYouItem, OutcomeItem } from '../../shared/mobile';
+import type { ConversationSummary, FeedItem, JobSlice, MobileConvState, OutcomeItem } from '../../shared/mobile';
 import type { FeedStore, LogFn } from './types';
 
 const SPOKEN_MAX = 600;
@@ -49,7 +49,7 @@ export function createFeedStore(filePath: string, max = 500): FeedStore {
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<FeedFile>;
     if (raw && Array.isArray(raw.items)) {
       items = raw.items.filter((i): i is FeedItem => !!i && typeof i === 'object' && typeof (i as FeedItem).seq === 'number'
-        && ((i as FeedItem).kind === 'outcome' || (i as FeedItem).kind === 'needs-you'));
+        && (i as { kind?: unknown }).kind === 'outcome');
       items.sort((a, b) => a.seq - b.seq);
     }
     const maxItemSeq = items.length ? items[items.length - 1].seq : 0;
@@ -98,14 +98,12 @@ export function createOutcomeWatcher(o: {
   onItem: (item: FeedItem) => void;
   log: LogFn;
 }): { tick(summaries: ConversationSummary[], convs: Conversation[], slice: (id: string) => JobSlice | null): void } {
-  type Prev = { state: MobileConvState | null; lastUuid: string | null; lastQuestionKey: string | null };
+  type Prev = { state: MobileConvState | null; lastUuid: string | null };
   const prev = new Map<string, Prev>();
   let seeded = false;
-  const questionKey = (s: JobSlice | null): string =>
-    (s?.questions.map((q) => q.question).join('|') || s?.needs || '');
 
   return {
-    tick(summaries, convs, slice) {
+    tick(summaries, convs, _slice) {
       const convById = new Map(convs.map((c) => [c.id, c] as const));
       const alive = new Set<string>();
       for (const s of summaries) {
@@ -114,12 +112,10 @@ export function createOutcomeWatcher(o: {
         if (!seeded) {
           // First sight only records the state: nothing is announced for what
           // was already true before the watcher started.
-          let key: string | null = null;
-          if (s.state === 'blocked') { try { key = questionKey(slice(s.id)) || null; } catch { key = null; } }
-          prev.set(s.id, { state: s.state, lastUuid: null, lastQuestionKey: key });
+          prev.set(s.id, { state: s.state, lastUuid: null });
           continue;
         }
-        if (!p) { p = { state: null, lastUuid: null, lastQuestionKey: null }; prev.set(s.id, p); }
+        if (!p) { p = { state: null, lastUuid: null }; prev.set(s.id, p); }
         const was = p.state;
         if ((was === 'working' || was === 'blocked' || was === 'starting') && (s.state === 'done' || s.state === 'idle')) {
           const conv = convById.get(s.id);
@@ -137,24 +133,6 @@ export function createOutcomeWatcher(o: {
             p.lastUuid = la.uuid;
             o.onItem(item);
           }
-        }
-        if (s.state === 'blocked') {
-          let sl: JobSlice | null = null;
-          try { sl = slice(s.id); } catch { sl = null; }
-          const key = questionKey(sl);
-          if (key && key !== p.lastQuestionKey && sl) {
-            const draft: Omit<NeedsYouItem, 'seq'> = {
-              kind: 'needs-you', conversationId: s.id, title: s.title, peerName: s.peerName,
-              at: new Date().toISOString(), questions: sl.questions,
-              ...(sl.needs ? { needs: sl.needs } : {}),
-              ...(sl.suggestedReply ? { suggestedReply: sl.suggestedReply } : {}),
-            };
-            const item = o.feed.append(draft);
-            p.lastQuestionKey = key;
-            o.onItem(item);
-          }
-        } else {
-          p.lastQuestionKey = null;
         }
         p.state = s.state;
       }

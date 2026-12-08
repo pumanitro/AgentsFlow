@@ -32,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -87,6 +89,10 @@ class OkHttpApiClient(
 
     override suspend fun stop(id: String): ApiResult<Unit> = postUnit(listOf("conversations", id, "stop"))
 
+    override suspend fun setModel(id: String, model: String): ApiResult<Unit> =
+        authed(POST, listOf("conversations", id, "model"), OkResponse.serializer(),
+            body = JsonObject(mapOf("model" to JsonPrimitive(model))).toString()) { }
+
     override suspend fun done(id: String): ApiResult<Unit> = postUnit(listOf("conversations", id, "done"))
 
     override suspend fun reopen(id: String): ApiResult<Unit> = postUnit(listOf("conversations", id, "reopen"))
@@ -105,6 +111,12 @@ class OkHttpApiClient(
 
     override suspend fun pinned(): ApiResult<PinnedListResponse> =
         authed(GET, listOf("pinned"), PinnedListResponse.serializer()) { it }
+
+    override suspend fun models(): ApiResult<List<com.peersflow.mobile.wire.ModelOption>> =
+        authed(GET, listOf("models"), com.peersflow.mobile.wire.ModelsResponse.serializer()) { it.models }
+
+    override suspend fun skills(peerId: String): ApiResult<List<com.peersflow.mobile.wire.SkillSummary>> =
+        authed(GET, listOf("peers", peerId, "skills"), com.peersflow.mobile.wire.SkillsResponse.serializer()) { it.skills }
 
     override suspend fun vocabulary(): ApiResult<VocabularyResponse> =
         authed(GET, listOf("vocabulary"), VocabularyResponse.serializer()) { it }

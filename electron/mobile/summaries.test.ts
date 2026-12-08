@@ -23,7 +23,6 @@ describe('toSummary', () => {
     assert.equal(s.state, 'working');
     assert.equal(s.rawState, 'working');
     assert.equal(s.detail, 'working…');
-    assert.equal(s.needsYou, false);
     assert.equal(s.updatedAt, '2026-10-28T10:00:00.000Z');
     assert.equal(s.peerName, 'LISA');
     assert.equal(s.provider, 'claude');
@@ -34,7 +33,6 @@ describe('toSummary', () => {
     const job: JobState = { state: 'working', tempo: 'blocked', block: { questions: [{ question: 'Which option?' }] } };
     const s = toSummary(conv(), DIRS, undefined, job, 0);
     assert.equal(s.state, 'blocked');
-    assert.equal(s.needsYou, true);
     assert.equal(s.detail, 'Which option?');
     assert.equal(s.updatedAt, '2026-10-28T09:00:00.000Z');   // falls back to createdAt
   });
@@ -59,7 +57,7 @@ describe('toSummary', () => {
 
 function sum(id: string, p: Partial<ConversationSummary> = {}): ConversationSummary {
   return {
-    id, peerId: 'd1', peerName: 'LISA', title: id, detail: '', state: 'done', rawState: 'done', needsYou: false,
+    id, peerId: 'd1', peerName: 'LISA', title: id, detail: '', state: 'done', rawState: 'done',
     pinned: false, provider: 'claude', chatKind: 'chat', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
     hasSession: true, ...p,
   };
@@ -90,7 +88,7 @@ describe('orderSummaries', () => {
 
 describe('filterSummaries', () => {
   const list = [
-    sum('n', { state: 'blocked', needsYou: true, pinned: true }),
+    sum('n', { state: 'blocked', pinned: true }),
     sum('w', { state: 'working', pinned: true }),
     sum('s', { state: 'starting', pinned: true, peerId: 'd2' }),
     sum('d', { state: 'done', pinned: true }),
@@ -99,11 +97,22 @@ describe('filterSummaries', () => {
   ];
   const ids = (l: ConversationSummary[]) => l.map((s) => s.id);
   test('filters', () => {
-    assert.deepEqual(ids(filterSummaries(list, 'needs', null)), ['n']);
+    // 'needs' is gone: an unknown filter means all.
+    assert.equal(filterSummaries(list, 'needs', null).length, 6);
     assert.deepEqual(ids(filterSummaries(list, 'working', null)), ['w', 's']);
     assert.deepEqual(ids(filterSummaries(list, 'done', null)), ['d', 'f', 'i']);
     assert.equal(filterSummaries(list, 'all', null).length, 6);
     assert.equal(filterSummaries(list, null, null).length, 6);
     assert.deepEqual(ids(filterSummaries(list, 'working', 'd2')), ['s']);
+  });
+});
+
+describe('toSummary model', () => {
+  test('model present when the conversation has one', () => {
+    assert.equal(toSummary(conv({ model: 'opus' } as Partial<Conversation>), DIRS, undefined, null, 0).model, 'opus');
+  });
+  test('model absent when the conversation has none or an empty one', () => {
+    assert.equal('model' in toSummary(conv(), DIRS, undefined, null, 0), false);
+    assert.equal('model' in toSummary(conv({ model: '' } as Partial<Conversation>), DIRS, undefined, null, 0), false);
   });
 });

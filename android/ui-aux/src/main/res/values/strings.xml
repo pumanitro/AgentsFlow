@@ -31,7 +31,7 @@
     <string name="unpair_confirm">Forget this Mac and sign out?</string>
     <string name="unpair_yes">Unpair now</string>
     <string name="cancel">Cancel</string>
-    <string name="voice_peer_label">Voice assistant peer</string>
+    <string name="voice_peer_label">Default agent for new chats</string>
     <string name="voice_peer_default">(default: LISA)</string>
     <string name="voice_peer_none">No peer found</string>
     <string name="live_stt">Live transcription (words as you speak)</string>
@@ -72,6 +72,5 @@
     <string name="play">Play</string>
     <string name="stop">Stop</string>
     <string name="open_chat">Open chat</string>
-    <string name="answer_in_chat">Answer in the chat</string>
     <string name="needs_prefix">needs:</string>
 </resources>

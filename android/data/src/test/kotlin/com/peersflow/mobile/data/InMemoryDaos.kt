@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.map
 
 class MemPeerDao : PeerDao {
     val rows = MutableStateFlow<Map<String, PeerEntity>>(emptyMap())
-    override fun observeAll(): Flow<List<PeerEntity>> = rows.map { it.values.sortedBy { r -> r.id } }
+    override fun observeAll(): Flow<List<PeerEntity>> = rows.map { it.values.toList() } // insertion order, like ORDER BY rowid
     override suspend fun upsertAll(rows: List<PeerEntity>) { this.rows.value = this.rows.value + rows.associateBy { it.id } }
     override suspend fun deleteAll() { rows.value = emptyMap() }
 }

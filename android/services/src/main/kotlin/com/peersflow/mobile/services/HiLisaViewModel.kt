@@ -6,6 +6,10 @@ import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.DefaultAgent
+import com.peersflow.mobile.wire.ModelCatalog
+import com.peersflow.mobile.wire.ModelOption
+import com.peersflow.mobile.wire.PeerSummary
 import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
@@ -51,6 +55,12 @@ data class HiLisaUiState(
     val notice: String? = null,
     /** Set after a successful send; the overlay closes itself. */
     val closeRequested: Boolean = false,
+    /** Every agent the new chat can go to (agent picker). */
+    val peers: List<PeerSummary> = emptyList(),
+    /** Models for the new chat (model picker); never empty. */
+    val models: List<ModelOption> = ModelCatalog.FALLBACK,
+    /** Model alias for the new chat; "" = the Mac's default. */
+    val model: String = "",
 )
 
 /**
@@ -66,7 +76,7 @@ class HiLisaViewModel(
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(HiLisaUiState(connection = status.state.value))
+    private val _state = MutableStateFlow(HiLisaUiState(connection = status.state.value, model = session.prefs.value.chatModel))
     val state: StateFlow<HiLisaUiState> = _state.asStateFlow()
 
     private var handle: ListenHandle? = null
@@ -78,6 +88,7 @@ class HiLisaViewModel(
 
     init {
         viewModelScope.launch { status.state.collect { s -> _state.update { it.copy(connection = s) } } }
+        viewModelScope.launch { repo.peers().collect { list -> _state.update { it.copy(peers = list) } } }
         viewModelScope.launch {
             repo.summaries().collect { list ->
                 val live = latestLiveVoiceChat(list)
@@ -100,6 +111,10 @@ class HiLisaViewModel(
         countdownJob?.cancel()
         finishing = false
         _state.update { it.copy(source = sourceLabel, closeRequested = false, notice = null, phase = Phase.Listening("")) }
+        viewModelScope.launch {
+            val models = try { repo.models() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+            if (models.isNotEmpty()) _state.update { it.copy(models = models) }
+        }
         listenJob = viewModelScope.launch {
             if (session.session.value == null) {
                 setPhase(Phase.Error("Pair the phone first"))
@@ -125,12 +140,10 @@ class HiLisaViewModel(
     private suspend fun resolvePeer(): Target.NewChat? {
         val peers = repo.peers().first()
         val prefId = session.prefs.value.voicePeerId
-        val peer = prefId?.let { id -> peers.firstOrNull { it.id == id } }
-            ?: peers.firstOrNull { it.name.equals("LISA", ignoreCase = true) }
-            ?: peers.firstOrNull()
+        val peer = DefaultAgent.resolve(peers, prefId)
         return when {
             peer != null -> Target.NewChat(peer.id, peer.name)
-            prefId != null -> Target.NewChat(prefId, "LISA")
+            prefId != null -> Target.NewChat(prefId, DefaultAgent.NAME)
             else -> null
         }
     }
@@ -235,6 +248,29 @@ class HiLisaViewModel(
         }
     }
 
+    /**
+     * Send the new chat to [peerId] for this overlay session only (the saved default agent is untouched).
+     * During the confirm countdown it first cancels it, so nothing is auto-sent to a target the user just changed.
+     */
+    fun pickPeer(peerId: String) {
+        val peer = _state.value.peers.firstOrNull { it.id == peerId } ?: return
+        stopCountdown()
+        val t = Target.NewChat(peer.id, peer.name)
+        newChatTarget = t
+        setTarget(t)
+    }
+
+    /** Model for the new chat; remembered as this phone's next default ([com.peersflow.mobile.wire.VoicePrefs.chatModel]). */
+    fun pickModel(id: String) {
+        stopCountdown()
+        _state.update { it.copy(model = id) }
+        session.updatePrefs { it.copy(chatModel = id) }
+    }
+
+    private fun stopCountdown() {
+        if (_state.value.phase is Phase.Confirm) cancel()
+    }
+
     /** ⇄ between a new chat and the last live voice chat. */
     fun toggleContinue() {
         val cur = _state.value.target
@@ -255,7 +291,10 @@ class HiLisaViewModel(
         viewModelScope.launch {
             val result = try {
                 when (target) {
-                    is Target.NewChat -> repo.startChat(target.peerId, body, "voice", Instant.ofEpochMilli(clock()).toString(), Sources.VOICE)
+                    is Target.NewChat -> repo.startChat(
+                        target.peerId, body, "voice", Instant.ofEpochMilli(clock()).toString(), Sources.VOICE,
+                        _state.value.model.ifEmpty { null },
+                    )
                     is Target.Continue -> repo.send(target.conversationId, body, Sources.VOICE)
                 }
             } catch (e: CancellationException) {

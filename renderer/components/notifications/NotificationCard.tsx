@@ -13,8 +13,8 @@ export const hhmm = (iso: string) => {
 };
 
 /**
- * One "needs you" notice in the drawer. It is only a pointer: the title, the
- * chat it came from, "Look inside the chat — it needs you", the agent's body,
+ * One action notice in the drawer. It is only a pointer: the title, the
+ * chat it came from, "Look inside the chat to answer", the agent's body,
  * the attached files and "Open chat ›". The agent wrote its questions / to-dos
  * as plain text in that chat, and the user answers there by typing — nothing is
  * answered here. Dismiss is always available.

@@ -21,6 +21,7 @@ import com.peersflow.mobile.wire.Outbox
 import com.peersflow.mobile.wire.OutboxItem
 import com.peersflow.mobile.wire.OutboxKind
 import com.peersflow.mobile.wire.PeerSummary
+import com.peersflow.mobile.wire.ImageAttachment
 import com.peersflow.mobile.wire.ReplyRequest
 import com.peersflow.mobile.wire.ReplyResponse
 import com.peersflow.mobile.wire.SendResult
@@ -29,6 +30,13 @@ import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.SpawnConversationRequest
 import com.peersflow.mobile.wire.WireJson
+import com.peersflow.mobile.wire.ModelCatalog
+import com.peersflow.mobile.wire.ModelOption
+import com.peersflow.mobile.wire.ModelsResponse
+import com.peersflow.mobile.wire.SkillSummary
+import com.peersflow.mobile.wire.SkillsResponse
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -183,9 +191,15 @@ class ConversationRepositoryImpl(
 
     // ---- writes ----
 
-    override suspend fun send(id: String, text: String, source: String): SendResult {
+    override suspend fun send(id: String, text: String, source: String, images: List<ImageAttachment>): SendResult {
         val clientId = newId()
         val queued = OutboxItem(clientId, OutboxKind.REPLY, id, null, text, source, createdAt = nextStamp())
+        // Photos are too big for the outbox: they go now or the user retries.
+        if (images.isNotEmpty()) {
+            if (!online()) return SendResult.Failed(PHOTOS_OFFLINE)
+            val r = api.reply(id, ReplyRequest(text, source, clientId, images))
+            return if (r is ApiResult.Err && r.transport) SendResult.Failed(PHOTOS_OFFLINE) else replyResult(r, queued)
+        }
         if (!online()) return enqueue(queued)
         return replyResult(api.reply(id, ReplyRequest(text, source, clientId)), queued)
     }
@@ -199,15 +213,21 @@ class ConversationRepositoryImpl(
     }
 
     override suspend fun stop(id: String): SendResult = action { api.stop(id) }
+    // The Mac records the new model on the conversation; action()'s refresh pulls the patched summary.
+    override suspend fun setModel(id: String, model: String): SendResult = action { api.setModel(id, model) }
     override suspend fun done(id: String): SendResult = action { api.done(id) }
     override suspend fun reopen(id: String): SendResult = action { api.reopen(id) }
 
-    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult {
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult =
+        startChat(peerId, prompt, kind, spokenAt, source, null)
+
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?): SendResult {
         val clientId = newId()
+        // A queued chat loses its model: the outbox table has no column for it (no schema change in this run).
         val queued = OutboxItem(clientId, OutboxKind.SPAWN, null, peerId, prompt, source, chatKind = kind, spokenAt = spokenAt, createdAt = nextStamp())
         if (!online()) return enqueue(queued)
         val req = SpawnConversationRequest(
-            peerId = peerId, prompt = prompt, kind = kind, model = null,
+            peerId = peerId, prompt = prompt, kind = kind, model = model?.takeIf { it.isNotBlank() },
             contract = if (kind == "voice") "until-done" else null,
             clientId = clientId, spokenAt = spokenAt, source = source,
         )
@@ -215,11 +235,56 @@ class ConversationRepositoryImpl(
             is ApiResult.Ok -> {
                 _lastSpawnedId.value = r.value.conversationId
                 refresh()
-                SendResult.Sent(null)
+                SendResult.Sent(null, r.value.conversationId)
             }
             is ApiResult.Err -> if (r.transport) enqueue(queued) else SendResult.Failed(r.message)
         }
     }
+
+    // ---- model + skill pickers (memory cache, kv copy for offline / older Mac apps) ----
+
+    private val modelsLock = Mutex()
+    @Volatile private var modelsMem: List<ModelOption>? = null
+    @Volatile private var modelsAt: Long? = null
+
+    override suspend fun models(): List<ModelOption> = modelsLock.withLock {
+        val now = clock()
+        val mem = modelsMem
+        val at = modelsAt
+        if (mem != null && at != null && now - at < MODELS_TTL_MS) return@withLock mem
+        val r = api.models()
+        if (r is ApiResult.Ok && r.value.isNotEmpty()) {
+            modelsMem = r.value
+            modelsAt = now
+            runCatching { daos.kv.put(KvEntity(KV_MODELS, json.encodeToString(ModelsResponse.serializer(), ModelsResponse(r.value)))) }
+            return@withLock r.value
+        }
+        mem
+            ?: runCatching { daos.kv.get(KV_MODELS)?.let { json.decodeFromString(ModelsResponse.serializer(), it).models } }
+                .getOrNull()?.takeIf { it.isNotEmpty() }?.also { modelsMem = it }
+            ?: ModelCatalog.FALLBACK
+    }
+
+    private val skillsLock = Mutex()
+    private val skillsMem = HashMap<String, Pair<Long, List<SkillSummary>>>()
+
+    override suspend fun skills(peerId: String, force: Boolean): List<SkillSummary> = skillsLock.withLock {
+        val now = clock()
+        val mem = skillsMem[peerId]
+        if (!force && mem != null && now - mem.first < SKILLS_TTL_MS) return@withLock mem.second
+        when (val r = api.skills(peerId)) {
+            is ApiResult.Ok -> {
+                skillsMem[peerId] = now to r.value
+                runCatching { daos.kv.put(KvEntity(skillsKey(peerId), json.encodeToString(SkillsResponse.serializer(), SkillsResponse(r.value)))) }
+                r.value
+            }
+            is ApiResult.Err -> mem?.second
+                ?: runCatching { daos.kv.get(skillsKey(peerId))?.let { json.decodeFromString(SkillsResponse.serializer(), it).skills } }.getOrNull()
+                ?: emptyList()
+        }
+    }
+
+    private fun skillsKey(peerId: String) = "skills:$peerId"
 
     // ---- helpers ----
 
@@ -288,5 +353,10 @@ class ConversationRepositoryImpl(
     private companion object {
         const val PAGE = 50
         const val OFFLINE = "The Mac is not reachable right now"
+        const val KV_MODELS = "models"
+        const val MODELS_TTL_MS = 10 * 60 * 1000L
+        const val SKILLS_TTL_MS = 5 * 60 * 1000L
     }
 }
+
+private const val PHOTOS_OFFLINE = "Mac not reachable — messages with photos are not queued; try again when it is online"

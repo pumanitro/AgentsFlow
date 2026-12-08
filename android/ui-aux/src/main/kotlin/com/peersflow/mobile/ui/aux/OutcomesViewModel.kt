@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Clock
@@ -30,6 +31,9 @@ data class OutcomesUiState(
     val speakingSeq: Long? = null,
     val awayHeader: String? = null,
 )
+
+/** The only feed kind listed; items an older Mac build stored under other kinds are skipped. */
+private const val OUTCOME = "outcome"
 
 class OutcomesViewModel(
     private val outcomes: OutcomesRepository,
@@ -51,13 +55,13 @@ class OutcomesViewModel(
         val live = MutableStateFlow(OutcomesUiState())
         state = live.asStateFlow()
         viewModelScope.launch {
-            combine(outcomes.feed(), outcomes.unseenCount(), speaking, away) { feed, unseen, sp, aw ->
+            combine(outcomes.feed().map { f -> f.filter { it.kind == OUTCOME } }, outcomes.unseenCount(), speaking, away) { feed, unseen, sp, aw ->
                 OutcomesUiState(groupByDay(feed), unseen, sp, aw)
             }.collect { s -> live.update { s } }
         }
         // computed once on entry: the first feed + unseen pair we see
         computeAway = viewModelScope.launch {
-            val feed = outcomes.feed().first()
+            val feed = outcomes.feed().first().filter { it.kind == OUTCOME }
             val unseen = outcomes.unseenCount().first()
             awayItems = feed.sortedBy { it.seq }.takeLast(unseen)
             away.value = if (unseen > 1) "$unseen conclusions while you were away" else null

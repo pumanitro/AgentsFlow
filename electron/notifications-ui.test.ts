@@ -33,7 +33,7 @@ const NOW = '2026-10-15T09:00:00.000Z';
 const lisa = (extra: Partial<UserNotification> = {}): UserNotification => ({
   id: 'n-1',
   level: 'action',
-  title: 'Abilitie timesheet (1–15 Oct) is ready — needs you',
+  title: 'Abilitie timesheet (1–15 Oct) is ready',
   body: 'I prepared the timesheet PDF. I asked 3 questions in the chat.',
   source: { kind: 'routine', conversationId: 'conv-1', conversationTitle: 'Abilitie timesheet · 15 Oct 09:00', routineName: 'Abilitie timesheet' },
   createdAt: NOW,
@@ -66,7 +66,7 @@ describe('drawer notice (NotificationCard) is only a pointer', () => {
     const html = render(h(NotificationCard, { n: lisa(), fileActions, onOpenChat: () => {}, onDismiss: () => {} }));
     assert.match(html, /Abilitie timesheet \(1–15 Oct\) is ready/);
     assert.match(html, /Abilitie timesheet · 15 Oct 09:00/);
-    assert.match(html, /Look inside the chat — it needs you/);
+    assert.match(html, /Look inside the chat to answer/);
     assert.match(html, /I asked 3 questions in the chat\./);
     assert.match(html, /October timesheet \(PDF\)/);
     assert.deepEqual(buttons(html).map((b) => b.label), ['Open', 'Reveal', 'Open chat ›', 'Dismiss']);
@@ -85,7 +85,7 @@ describe('drawer notice (NotificationCard) is only a pointer', () => {
     const legacy = { ...lisa(), questions: [{ id: 'q1', text: 'Secret question?', kind: 'yesno' }], todos: [{ id: 't1', text: 'Secret to-do', done: false }] } as unknown as UserNotification;
     const html = render(h(NotificationCard, { n: legacy, fileActions, onOpenChat: () => {}, onDismiss: () => {} }));
     assert.doesNotMatch(html, /Secret question|Secret to-do/);
-    assert.match(html, /Look inside the chat — it needs you/);
+    assert.match(html, /Look inside the chat to answer/);
   });
 
   it('the in-chat question card is gone', () => {

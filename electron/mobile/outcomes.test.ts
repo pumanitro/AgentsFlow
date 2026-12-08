@@ -60,6 +60,19 @@ describe('createFeedStore', () => {
     b.flushSync();
     assert.equal(createFeedStore(file).latestSeq(), 6);
   });
+  test('needs-you items stored by an older build are dropped on load and the sequence number is kept', () => {
+    const file = path.join(TMP, 'old-build.json');
+    fs.writeFileSync(file, JSON.stringify({ version: 1, seq: 7, items: [
+      { seq: 5, kind: 'outcome', conversationId: 'c', title: 't', peerName: 'p', at: 'x', spoken: 'done', messageId: 'm5' },
+      { seq: 6, kind: 'needs-you', conversationId: 'c', title: 't', peerName: 'p', at: 'x', questions: [] },
+      { seq: 7, kind: 'needs-you', conversationId: 'c', title: 't', peerName: 'p', at: 'x', questions: [] },
+    ] }));
+    const s = createFeedStore(file);
+    assert.deepEqual(s.after(0).map((i) => [i.seq, i.kind]), [[5, 'outcome']]);
+    assert.equal(s.latestSeq(), 7);
+    const next = s.append({ kind: 'outcome', conversationId: 'c', title: 't', peerName: 'p', at: 'x', spoken: 'again', messageId: 'm8' });
+    assert.equal(next.seq, 8);
+  });
   test('corrupt file starts empty', () => {
     const file = path.join(TMP, 'bad.json');
     fs.writeFileSync(file, 'nope');
@@ -71,7 +84,7 @@ describe('createFeedStore', () => {
 
 function sum(id: string, state: ConversationSummary['state']): ConversationSummary {
   return {
-    id, peerId: 'd1', peerName: 'LISA', title: 'Invoices', detail: '', state, rawState: state, needsYou: state === 'blocked',
+    id, peerId: 'd1', peerName: 'LISA', title: 'Invoices', detail: '', state, rawState: state,
     pinned: true, provider: 'claude', chatKind: 'chat', createdAt: '2026-10-28T09:00:00.000Z', updatedAt: '2026-10-28T09:00:00.000Z', hasSession: true,
   };
 }
@@ -126,21 +139,13 @@ describe('createOutcomeWatcher', () => {
     w.tick([sum('c1', 'done'), sum('c2', 'blocked')], CONVS, () => SLICE);
     assert.equal(items.length, 0);
   });
-  test('blocked transition emits one needs-you; same question again emits nothing; new question emits', () => {
-    const { w, items } = watcher(null);
+  test('a chat that starts waiting adds nothing to the feed', () => {
+    const { w, items, feed } = watcher(null);
     w.tick([sum('c2', 'working')], CONVS, () => null);
     w.tick([sum('c2', 'blocked')], CONVS, () => SLICE);
-    assert.equal(items.length, 1);
-    const it = items[0];
-    assert.equal(it.kind, 'needs-you');
-    if (it.kind !== 'needs-you') return;
-    assert.equal(it.questions.length, 1);
-    assert.equal(it.suggestedReply, 'commit and push it');
-    assert.equal(it.needs, 'Which option?');
-    w.tick([sum('c2', 'blocked')], CONVS, () => SLICE);
-    assert.equal(items.length, 1);
     w.tick([sum('c2', 'blocked')], CONVS, () => ({ ...SLICE, questions: [{ id: 'q0', question: 'Ship it?', options: [] }] }));
-    assert.equal(items.length, 2);
+    assert.equal(items.length, 0);
+    assert.equal(feed.latestSeq(), 0);
   });
   test('blocked → done also emits an outcome; vanished rows are forgotten', () => {
     const { w, items } = watcher({ text: 'Zrobione. Wszystko działa.', at: '', uuid: 'z1' });
@@ -152,7 +157,6 @@ describe('createOutcomeWatcher', () => {
     w.tick([], CONVS, () => null);
     // c1 reappears blocked after being forgotten: treated as a fresh transition.
     w.tick([sum('c1', 'blocked')], CONVS, () => SLICE);
-    assert.equal(items.length, 2);
-    assert.equal(items[1].kind, 'needs-you');
+    assert.equal(items.length, 1);
   });
 });

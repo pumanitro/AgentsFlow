@@ -161,7 +161,7 @@ async function toolAddRemotePeer(raw: AddRemotePeerArgs): Promise<Record<string,
       nodeBin: str(raw.node_bin),
       testOnly: raw.test_only === true,
     },
-    180_000,
+    330_000,
   );
   if (!envelope) return textContent('Peers Flow did not respond (bridge unavailable or timed out).', true);
   return textContent(JSON.stringify(envelope, null, 2), envelope.status === 'failure');
@@ -193,7 +193,7 @@ async function toolAddLocalPeer(raw: AddLocalPeerArgs): Promise<Record<string, u
       ...(raw.display_name !== undefined ? { displayName: raw.display_name } : {}),
       testOnly: raw.test_only === true,
     },
-    20_000,
+    150_000,
   );
   if (!envelope) return textContent('Peers Flow did not respond (bridge unavailable or timed out).', true);
   return textContent(JSON.stringify(envelope, null, 2), envelope.status === 'failure');

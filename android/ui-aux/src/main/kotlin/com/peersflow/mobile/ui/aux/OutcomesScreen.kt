@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -123,8 +122,7 @@ fun OutcomesScreen(vm: OutcomesViewModel, onOpenChat: (String) -> Unit, onBack: 
                     )
                 }
                 items(group.items, key = { it.seq }) { item ->
-                    if (item.kind == "needs-you") NeedsYouRow(item, onOpenChat)
-                    else OutcomeRow(item, speaking = state.speakingSeq == item.seq, vm = vm, onOpenChat = onOpenChat)
+                    OutcomeRow(item, speaking = state.speakingSeq == item.seq, vm = vm, onOpenChat = onOpenChat)
                 }
             }
             item(key = "end") { Box(Modifier.height(16.dp)) }
@@ -178,34 +176,6 @@ private fun OutcomeRow(item: FeedItem, speaking: Boolean, vm: OutcomesViewModel,
             TextButton(onClick = { onOpenChat(item.conversationId) }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text(stringResource(R.string.open_chat))
             }
-        }
-    }
-}
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun NeedsYouRow(item: FeedItem, onOpenChat: (String) -> Unit) {
-    val q = item.questions.firstOrNull()
-    RailCard(Palette.WARN) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("${item.peerName} · ${item.title}", color = Color(Palette.MUTED), fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
-            Text(timeOf(item.at), color = Color(Palette.SUBTLE), fontSize = 12.sp)
-        }
-        Text(q?.question ?: item.title, color = Color(Palette.ON_BG), fontSize = 15.sp)
-        if (q != null && q.options.isNotEmpty()) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                q.options.forEach { o ->
-                    Text(
-                        o.label, color = Color(Palette.ON_BG), fontSize = 13.sp,
-                        modifier = Modifier
-                            .background(Color(Palette.SURFACE_VARIANT), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-            }
-        }
-        TextButton(onClick = { onOpenChat(item.conversationId) }, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text(stringResource(R.string.answer_in_chat))
         }
     }
 }

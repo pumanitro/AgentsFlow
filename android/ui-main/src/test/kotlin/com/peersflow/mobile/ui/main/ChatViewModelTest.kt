@@ -4,8 +4,6 @@ import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.JobSlice
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessageKinds
-import com.peersflow.mobile.wire.NeedsYouQuestion
-import com.peersflow.mobile.wire.QuestionOption
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.Sources
 import com.peersflow.mobile.wire.fakes.AlwaysAllowGate
@@ -38,45 +36,36 @@ class ChatViewModelTest {
 
     @After fun tearDown() = Dispatchers.resetMain()
 
-    private val question = NeedsYouQuestion(
-        id = "q1", question = "Which database?",
-        options = listOf(QuestionOption("Postgres"), QuestionOption("SQLite", "small")),
-    )
-
-    private fun repoWithQuestion(): ScriptedRepo {
-        val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("c1", state = "blocked", needsYou = true)))
-        base.details.value = mapOf(
-            "c1" to ConversationDetail(
-                conv("c1", state = "blocked", needsYou = true),
-                JobSlice(state = "blocked", questions = listOf(question), suggestedReply = "Use Postgres"),
-            ),
-        )
+    private fun repo(): ScriptedRepo {
+        val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("c1", state = "working")))
+        base.details.value = mapOf("c1" to ConversationDetail(conv("c1", state = "working"), JobSlice(state = "working")))
         return ScriptedRepo(base)
     }
 
     private fun TestScope.chat(repo: ScriptedRepo, voice: FakeVoiceEngine = FakeVoiceEngine()): ChatViewModel =
         ChatViewModel("c1", repo, FakeServerStatus(), voice, AlwaysAllowGate, SilentAudioSource()).also { advanceUntilIdle() }
 
-    @Test fun chipsComeFromFirstQuestionOptionsPlusSuggestedReply() = runTest(dispatcher) {
-        val vm = chat(repoWithQuestion())
-        val chips = vm.state.value.chips
-        assertEquals(listOf("Postgres", "SQLite", "Use Postgres", "Other…"), chips.map { it.label })
-        assertEquals(listOf(NeedsChipKind.OPTION, NeedsChipKind.OPTION, NeedsChipKind.QUICK, NeedsChipKind.OTHER), chips.map { it.kind })
-        assertTrue(vm.state.value.showNeedsCard)
-        assertEquals("Which database?", vm.state.value.needsText)
+    @Test fun stateWordCoversEveryRowOfTheStatesTable() {
+        assertEquals(R.string.state_working, stateWordRes("working", true))
+        assertEquals(R.string.state_waiting, stateWordRes("blocked", true))
+        assertEquals(R.string.state_starting, stateWordRes("starting", true))
+        assertEquals(R.string.state_done, stateWordRes("done", true))
+        assertEquals(R.string.state_failed, stateWordRes("failed", true))
+        assertEquals(R.string.state_idle, stateWordRes("idle", true))
+        assertEquals(R.string.state_history, stateWordRes("working", false))
     }
 
-    @Test fun answerWithOptionSendsTheOptionLabel() = runTest(dispatcher) {
-        val repo = repoWithQuestion()
-        val vm = chat(repo)
-        vm.answer(question.options[1], null)
-        advanceUntilIdle()
-        assertEquals(listOf(Triple<String?, String, String>("q1", "SQLite", Sources.PHONE)), repo.answers)
-        assertEquals("Answered", vm.state.value.toast?.message)
+    @Test fun topActionIsStopWhileRunningElseDoneElseReopen() {
+        fun st(state: String, pinned: Boolean) = ChatUiState(detail = ConversationDetail(conv("c1", state = state, pinned = pinned), JobSlice(state = state)))
+        assertEquals(TopAction.STOP, st("working", true).topAction)
+        assertEquals(TopAction.STOP, st("blocked", true).topAction)
+        assertEquals(TopAction.STOP, st("starting", true).topAction)
+        assertEquals(TopAction.DONE, st("idle", true).topAction)
+        assertEquals(TopAction.REOPEN, st("done", false).topAction)
     }
 
     @Test fun holdToTalkConfirmsThenSendsAsVoiceAfterCountdown() = runTest(dispatcher) {
-        val repo = repoWithQuestion()
+        val repo = repo()
         val vm = chat(repo)
         vm.startListening()
         assertTrue(vm.state.value.recording is RecordingState.Listening)
@@ -93,7 +82,7 @@ class ChatViewModelTest {
     }
 
     @Test fun cancelConfirmMovesTextIntoComposerAndSendsNothing() = runTest(dispatcher) {
-        val repo = repoWithQuestion()
+        val repo = repo()
         val vm = chat(repo)
         vm.startListening()
         vm.stopListening()
@@ -107,7 +96,7 @@ class ChatViewModelTest {
     }
 
     @Test fun missingMicPermissionShowsErrorThenIdle() = runTest(dispatcher) {
-        val vm = ChatViewModel("c1", repoWithQuestion(), FakeServerStatus(), FakeVoiceEngine(), AlwaysAllowGate, SilentAudioSource(),
+        val vm = ChatViewModel("c1", repo(), FakeServerStatus(), FakeVoiceEngine(), AlwaysAllowGate, SilentAudioSource(),
             hasMicPermission = { false })
         advanceUntilIdle()
         vm.startListening()
@@ -117,7 +106,7 @@ class ChatViewModelTest {
     }
 
     @Test fun notRunningFailureOffersStartNewChatWithSameText() = runTest(dispatcher) {
-        val repo = repoWithQuestion().apply { sendResult = SendResult.Failed("This chat is not running", notRunning = true) }
+        val repo = repo().apply { sendResult = SendResult.Failed("This chat is not running", notRunning = true) }
         val vm = chat(repo)
         vm.setComposer("please continue")
         vm.send()
@@ -133,7 +122,7 @@ class ChatViewModelTest {
     }
 
     @Test fun sentViaOpenChatToastAndToolResultsFoldUntilExpanded() = runTest(dispatcher) {
-        val repo = repoWithQuestion().apply { sendResult = SendResult.Sent("open-chat") }
+        val repo = repo().apply { sendResult = SendResult.Sent("open-chat") }
         repo.base.messageMap.value = mapOf(
             "c1" to listOf(
                 MessageEntry("m2", MessageKinds.TOOL_USE, "2026-10-28T10:00:02Z", "ls", toolUseId = "t1"),
@@ -153,5 +142,40 @@ class ChatViewModelTest {
         advanceUntilIdle()
         assertEquals(PendingMsg.Status.SENT, vm.state.value.pending.last().status)   // shown under the bubble, not as a pop-up
         assertFalse(vm.state.value.sending)
+    }
+
+    @Test fun modelLabelComesFromSummaryAndNoSkillsAreFetched() = runTest(dispatcher) {
+        val repo = repo()
+        repo.base.details.value = repo.base.details.value.mapValues { (_, d) -> d.copy(summary = d.summary.copy(model = "opus")) }
+        val vm = chat(repo)
+        assertEquals("Opus", vm.state.value.modelLabel)
+        assertEquals(emptyList<String>(), repo.base.skillRequests)
+    }
+
+    @Test fun defaultModelLabelWhenSummaryHasNone() = runTest(dispatcher) {
+        assertEquals("Default", chat(repo()).state.value.modelLabel)
+    }
+
+    @Test fun changeModelSwitchesLabelAtOnceAndToastsOnSuccess() = runTest(dispatcher) {
+        val repo = repo()
+        val vm = chat(repo)
+        vm.changeModel("sonnet")
+        assertEquals("Sonnet", vm.state.value.modelLabel)
+        advanceUntilIdle()
+        assertEquals(listOf("c1" to "sonnet"), repo.modelSets)
+        assertEquals("Switched to Sonnet", vm.state.value.toast?.message)
+        assertEquals("sonnet", vm.state.value.modelId)
+        vm.changeModel("sonnet")   // same pick: nothing sent
+        advanceUntilIdle()
+        assertEquals(1, repo.modelSets.size)
+    }
+
+    @Test fun changeModelRevertsLabelAndShowsTheErrorOnFailure() = runTest(dispatcher) {
+        val repo = repo().apply { modelResult = SendResult.Failed("the chat is not running", notRunning = true) }
+        val vm = chat(repo)
+        vm.changeModel("opus")
+        advanceUntilIdle()
+        assertEquals("Default", vm.state.value.modelLabel)
+        assertEquals("the chat is not running", vm.state.value.toast?.message)
     }
 }

@@ -50,6 +50,7 @@ dependencies {
     implementation(libs.markwon.core)
     implementation(libs.markwon.ext.tables)
     implementation(libs.core.ktx)
+    implementation(libs.activity.compose)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

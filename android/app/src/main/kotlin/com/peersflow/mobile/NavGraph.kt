@@ -1,6 +1,7 @@
 package com.peersflow.mobile
 
 import android.Manifest
+import android.net.Uri
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,9 +16,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.peersflow.mobile.glue.isAssistantRoleHeld
 import com.peersflow.mobile.glue.requestAssistantRole
 import com.peersflow.mobile.services.Notifier
@@ -33,6 +36,8 @@ import com.peersflow.mobile.ui.main.ChatScreen
 import com.peersflow.mobile.ui.main.ChatViewModel
 import com.peersflow.mobile.ui.main.HomeScreen
 import com.peersflow.mobile.ui.main.HomeViewModel
+import com.peersflow.mobile.ui.main.NewChatScreen
+import com.peersflow.mobile.ui.main.NewChatViewModel
 
 private fun granted(ctx: Context, permission: String) =
     ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
@@ -41,6 +46,11 @@ private fun granted(ctx: Context, permission: String) =
 private object PermissionAsks {
     var mic = false
     var notifications = false
+}
+
+private fun newChatRoute(peerId: String?, model: String?): String {
+    val q = listOfNotNull(peerId?.let { "peer=" + Uri.encode(it) }, model?.let { "model=" + Uri.encode(it) })
+    return if (q.isEmpty()) "newchat" else "newchat?" + q.joinToString("&")
 }
 
 private fun NavHostController.toPairing() = navigate("pairing") {
@@ -125,6 +135,7 @@ fun NavGraph(
                 onHiLisa = { ctx.startActivity(HiLisaActivity.intent(ctx, "home")) },
                 onOutcomes = { nav.navigate("outcomes") },
                 onSettings = { nav.navigate("settings") },
+                onNewChat = { nav.navigate(newChatRoute(null, null)) },
             )
         }
         composable("chat/{id}") { entry ->
@@ -144,6 +155,28 @@ fun NavGraph(
                     )
                 },
                 onBack = { nav.popBackStack() },
+                onNewChat = { peer, model -> nav.navigate(newChatRoute(peer, model)) },
+            )
+        }
+        composable(
+            "newchat?peer={peer}&model={model}",
+            arguments = listOf(
+                navArgument("peer") { type = NavType.StringType; nullable = true; defaultValue = null },
+                navArgument("model") { type = NavType.StringType; nullable = true; defaultValue = null },
+            ),
+        ) { entry ->
+            val peer = entry.arguments?.getString("peer")
+            val model = entry.arguments?.getString("model")
+            NewChatScreen(
+                vm = viewModel(key = "newchat:${entry.id}") {
+                    NewChatViewModel(
+                        AppGraph.repo, AppGraph.status, AppGraph.session, AppGraph.voice, AppGraph.gate, AppGraph.audio,
+                        initialPeerId = peer, initialModel = model,
+                        hasMicPermission = { granted(ctx.applicationContext, Manifest.permission.RECORD_AUDIO) },
+                    )
+                },
+                onBack = { nav.popBackStack() },
+                onOpenChat = { id -> nav.navigate("chat/$id") { popUpTo("home"); launchSingleTop = true } },
             )
         }
         composable("outcomes") {

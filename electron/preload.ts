@@ -5,6 +5,10 @@ import { NOTIFICATIONS_IPC, type NotificationsSnapshot } from '../shared/notific
 import { SERVICES_IPC, type ServicesSnapshot } from '../shared/services';
 import { HOOKGUARDS_IPC, type HookGuardsSnapshot } from '../shared/hookguards';
 import { makeMobileApi } from './mobile/preload-api';
+import { makeRendererPerfApi } from './perf-preload';
+
+const rendererPerf = makeRendererPerfApi(ipcRenderer, process);
+rendererPerf.startHeapPings();
 
 const api: AgentsFlowApi = {
   mobile: makeMobileApi(ipcRenderer),
@@ -43,6 +47,8 @@ const api: AgentsFlowApi = {
   getPerfSnapshot: () => ipcRenderer.invoke('perf:snapshot'),
   getPerfHistory: () => ipcRenderer.invoke('perf:history'),
   savePerfReport: (rangeMin: number) => ipcRenderer.invoke('perf:report', rangeMin),
+  reportChatOpen: (report) => rendererPerf.reportChatOpen(report),
+  reportRendererStall: (report) => rendererPerf.reportRendererStall(report),
 
   getCodexAccount: (force) => ipcRenderer.invoke('codex:account', force),
   listAccounts: () => ipcRenderer.invoke('accounts:list'),

@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import type { ChatKind, Conversation, PinnedDivider, PinnedItemRef, PinnedTodo, RunContract, TrackedDirectory } from '../../shared/types';
+import type { ChatKind, Conversation, PinnedDivider, PinnedItemRef, PinnedTodo, RunContract, SlashCommand, TrackedDirectory } from '../../shared/types';
 import type { NotificationsSnapshot } from '../../shared/notifications';
 import type { CodexSnapshot } from '../../shared/codex';
 import type { ClaudeAgentJsonRow, JobState } from '../claude-cli';
@@ -33,10 +33,13 @@ export interface GatewayDeps {
   sendToSession(opts: { sessionId: string; attachId: string; text: string; verify?: () => boolean }): Promise<SendResult>;
   stopAgent(daemonShort: string, host?: string): Promise<void>;
   setPinned(id: string, pinned: boolean): void;                       // persists AND broadcasts to the renderer
+  /** Switch a running chat's model (`''` = Default) and record it on the conversation; rejects when it could not be sent. */
+  setModel?: (conv: Conversation, alias: string) => Promise<void>;
   spawn(req: { dir: TrackedDirectory; prompt: string; title?: string; chatKind: ChatKind; model?: string; contract?: RunContract }):
     Promise<{ conversationId: string; sessionId: string; daemonShort: string }>;
   notifications: { snapshot(): NotificationsSnapshot; dismiss(id: string): void } | null;
   codexSnapshot?: (id: string) => Promise<CodexSnapshot>;
+  listSkills?: (dir: TrackedDirectory) => Promise<SlashCommand[]>;   // optional like codexSnapshot: tests / older wiring omit it ⇒ no skills
   bus: EventEmitter;                // emits 'conversations.changed' | 'notifications.changed' (see bus.ts)
   exec: ExecFn;                     // child_process wrapper (claude --version, tailscale …)
   log: LogFn;

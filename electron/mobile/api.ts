@@ -20,6 +20,9 @@ import {
   type PeerSummary,
   type ReplyResponse,
   type SpawnConversationResponse,
+  MOBILE_CLAUDE_MODELS,
+  type ModelsResponse,
+  type SkillsResponse,
 } from '../../shared/mobile';
 import type { CodexSnapshot } from '../../shared/codex';
 import type { UserNotification } from '../../shared/notifications';
@@ -29,7 +32,9 @@ import { sliceFromJobState, readJobSlice } from './job-state';
 import { filterSummaries, orderSummaries, toSummary } from './summaries';
 import { hasUserTextAfter, readMessagesPage } from './transcript-tailer';
 import { buildVocabulary } from './vocabulary';
+import { createSkillsCache } from './skills';
 import { HttpError } from './server';
+import { composeWithImages, parseImages, saveImages } from './images';
 import { buildPinnedList } from './pinned';
 import type { PinnedListResponse } from '../../shared/mobile';
 import type { ApiContext, DeviceRecord, RouteCtx } from './types';
@@ -203,8 +208,35 @@ export function registerRoutes(ctx: ApiContext): void {
   server.addRoute('GET', '/health', 'view', () => ctx.health());
 
   server.addRoute('GET', '/peers', 'view', () => {
-    const peers: PeerSummary[] = deps.store.getDirectories().map((d) => ({ id: d.id, name: d.displayName, path: d.path, remote: !!d.remote }));
+    // Same order as the desktop sidebar: newest chat first, a peer with no chats by when it was added.
+    const lastChat = new Map<string, string>();
+    for (const c of deps.store.getConversations()) {
+      if ((c.createdAt ?? '') > (lastChat.get(c.directoryId) ?? '')) lastChat.set(c.directoryId, c.createdAt);
+    }
+    const key = (d: { id: string; addedAt?: string }): string => lastChat.get(d.id) || d.addedAt || '';
+    const peers: PeerSummary[] = [...deps.store.getDirectories()]
+      .sort((a, b) => { const ax = key(a), bx = key(b); return ax < bx ? 1 : ax > bx ? -1 : 0; })
+      .map((d) => ({ id: d.id, name: d.displayName, path: d.path, remote: !!d.remote }));
     return { peers };
+  });
+
+  server.addRoute('GET', '/models', 'view', (): ModelsResponse => ({ models: MOBILE_CLAUDE_MODELS.map((m) => ({ ...m })) }));
+
+  // Slash commands + skills of one peer (the desktop "/" menu's list). Never an error
+  // for a known peer: a missing or failing lister answers an empty list.
+  const listSkills = deps.listSkills;
+  const skillsCache = listSkills ? createSkillsCache({ list: listSkills, now: () => nowMs(ctx) }) : null;
+  server.addRoute('GET', '/peers/:id/skills', 'view', async (r): Promise<SkillsResponse> => {
+    const dir = deps.store.getDirectories().find((d) => d.id === r.params.id);
+    if (!dir) throw new HttpError(404, 'not_found', 'no such peer');
+    let skills: SkillsResponse['skills'] = [];
+    if (skillsCache) {
+      try { skills = await skillsCache.get(dir); } catch (e) {
+        log('skills', { deviceId: r.device?.id, peerId: dir.id, ok: false, error: e instanceof Error ? e.message.slice(0, 200) : 'error' });
+      }
+    }
+    log('skills', { deviceId: r.device?.id, peerId: dir.id, count: skills.length });
+    return { skills };
   });
 
   server.addRoute('GET', '/conversations', 'view', (r) => ({
@@ -247,8 +279,11 @@ export function registerRoutes(ctx: ApiContext): void {
   // reply + answer share one send path; only the idempotency key and log verb differ.
   const send = async (r: RouteCtx, verb: 'reply' | 'answer'): Promise<ReplyResponse> => {
     const b = bodyOf(r);
-    const text = reqStr(b.text, 'text', 1, MAX_TEXT);
+    const images = parseImages(b.images);
+    const typed = reqStr(b.text, 'text', images.length ? 0 : 1, MAX_TEXT);
     const clientId = reqStr(b.clientId, 'clientId', 1, MAX_CLIENT_ID);
+    // Photos land beside desktop pastes; the agent gets their paths in the text.
+    const text = composeWithImages(typed, saveImages(deps.userDataDir, clientId, images));
     const key = `${verb}:${clientId}`;
     const running = inflight.get(key) as Promise<ReplyResponse> | undefined;
     if (running) { const res = await running; return { ...res, duplicate: true }; }
@@ -293,6 +328,27 @@ export function registerRoutes(ctx: ApiContext): void {
   server.addRoute('POST', '/conversations/:id/reply', 'talk', (r) => send(r, 'reply'));
   server.addRoute('POST', '/conversations/:id/answer', 'talk', (r) => send(r, 'answer'));
 
+  // Switch the model of an existing chat: `/model <alias>` typed into its session (see model-switch.ts).
+  server.addRoute('POST', '/conversations/:id/model', 'talk', async (r) => {
+    const b = bodyOf(r);
+    if (typeof b.model !== 'string' || !MOBILE_CLAUDE_MODELS.some((m) => m.id === b.model)) {
+      throw new HttpError(400, 'bad_request', 'model must be one of: ' + MOBILE_CLAUDE_MODELS.map((m) => m.id || '""').join(', '));
+    }
+    const conv = needConv(ctx, r.params.id);
+    if (isCodex(conv)) throw new HttpError(503, 'unavailable', 'Codex chats are read-only on the phone for now');
+    if (!deps.setModel) throw new HttpError(503, 'unavailable', 'model switching is not available');
+    if (!conv.sessionId || (!conv.daemonShort && !findLiveRow(conv, deps.liveRows()))) {
+      log('model', { deviceId: r.device?.id, conversationId: conv.id, ok: false, error: 'not running' });
+      throw new HttpError(409, 'conflict', 'the chat is not running');
+    }
+    try { await deps.setModel(conv, b.model); } catch (err) {
+      log('model', { deviceId: r.device?.id, conversationId: conv.id, ok: false });
+      throw new HttpError(409, 'conflict', `could not switch the model: ${(err as Error)?.message ?? err}`);
+    }
+    log('model', { deviceId: r.device?.id, conversationId: conv.id, ok: true, model: b.model || 'default' });
+    return { ok: true };
+  });
+
   server.addRoute('POST', '/conversations/:id/stop', 'talk', async (r) => {
     const conv = needConv(ctx, r.params.id);
     if (isCodex(conv)) throw new HttpError(503, 'unavailable', 'Codex chats are read-only on the phone for now');
@@ -318,7 +374,7 @@ export function registerRoutes(ctx: ApiContext): void {
     if (b.kind !== 'chat' && b.kind !== 'voice') throw new HttpError(400, 'bad_request', 'kind must be chat or voice');
     const kind = b.kind;
     const clientId = reqStr(b.clientId, 'clientId', 1, MAX_CLIENT_ID);
-    const model = optStr(b.model, 'model', 100);
+    const model = optStr(b.model, 'model', 100) || undefined;   // "" = the CLI default
     const contract = contractOf(b.contract);
     const spokenAt = optStr(b.spokenAt, 'spokenAt', 64);
     const key = `spawn:${clientId}`;

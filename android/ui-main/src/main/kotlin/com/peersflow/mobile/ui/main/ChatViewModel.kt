@@ -8,11 +8,12 @@ import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConvStates
 import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationRepository
+import com.peersflow.mobile.wire.ImageAttachment
 import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessageKinds
-import com.peersflow.mobile.wire.NeedsYouQuestion
-import com.peersflow.mobile.wire.QuestionOption
+import com.peersflow.mobile.wire.ModelCatalog
+import com.peersflow.mobile.wire.ModelOption
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.Sources
@@ -38,12 +39,18 @@ sealed interface RecordingState {
 /** A short message under the chat; [actionLabel] set ⇒ the screen shows a button that calls `onToastAction()`. */
 data class Toast(val message: String, val actionLabel: String? = null, val id: Long = 0)
 
-enum class NeedsChipKind { OPTION, QUICK, OTHER }
-
-data class NeedsChip(val label: String, val kind: NeedsChipKind, val option: QuestionOption? = null)
+/** The one action the chat's top bar shows beside the menu. */
+enum class TopAction { STOP, DONE, REOPEN }
 
 /** A message the user just sent from the phone, shown until the chat transcript contains it. */
-data class PendingMsg(val id: String, val text: String, val status: Status, val error: String? = null, val source: String = "phone") {
+/** A photo picked in the composer: the bytes to upload plus a small preview (an ImageBitmap; null in tests). */
+data class ComposerImage(val id: String, val attachment: ImageAttachment, val preview: androidx.compose.ui.graphics.ImageBitmap? = null)
+
+/** Most photos one message may carry (the Mac enforces the same cap). */
+const val MAX_COMPOSER_IMAGES = 6
+
+data class PendingMsg(val id: String, val text: String, val status: Status, val error: String? = null, val source: String = "phone",
+    val images: List<ComposerImage> = emptyList()) {
     enum class Status { SENDING, SENT, QUEUED, FAILED }
 }
 
@@ -55,13 +62,24 @@ data class ChatUiState(
     val hasOlder: Boolean = false,
     val loadingOlder: Boolean = false,
     val composer: String = "",
+    val attachments: List<ComposerImage> = emptyList(),
     val recording: RecordingState = RecordingState.Idle,
     val sending: Boolean = false,
     val toast: Toast? = null,
     val showThinking: Boolean = false,
     /** Ids of `tool_use` entries whose `tool_result` is unfolded. */
     val expandedTools: Set<String> = emptySet(),
+    /** Models the Mac offers (never empty: falls back to the built-in list). */
+    val models: List<ModelOption> = ModelCatalog.FALLBACK,
+    /** A model picked on the phone, shown at once; null ⇒ the Mac's summary is the truth. */
+    val modelOverride: String? = null,
 ) {
+    /** Id of the chat's current model ("" = the Mac's default). */
+    val modelId: String get() = modelOverride ?: detail?.summary?.model.orEmpty()
+    /** The chat's current model as a label ("Default" when the Mac's default). */
+    val modelLabel: String get() = ModelCatalog.label(models, modelId.ifEmpty { null })
+
+
     val greyed: Boolean get() = connection != ConnectionState.ONLINE
 
     val state: String get() = detail?.job?.state ?: detail?.summary?.state ?: ""
@@ -71,24 +89,8 @@ data class ChatUiState(
 
     val pinned: Boolean get() = detail?.summary?.pinned ?: true
 
-    val question: NeedsYouQuestion? get() = detail?.job?.questions?.firstOrNull()
-
-    val suggestedReply: String? get() = detail?.job?.suggestedReply?.takeIf { it.isNotBlank() }
-
-    val needsText: String? get() = question?.question ?: detail?.job?.needs?.takeIf { it.isNotBlank() }
-
-    val showNeedsCard: Boolean get() = question != null || suggestedReply != null || needsText != null
-
-    /** Options of the first open question, then the suggested reply, then "Other…" (focuses the composer). */
-    val chips: List<NeedsChip>
-        get() {
-            if (!showNeedsCard) return emptyList()
-            val out = mutableListOf<NeedsChip>()
-            question?.options?.forEach { out += NeedsChip(it.label, NeedsChipKind.OPTION, it) }
-            suggestedReply?.let { out += NeedsChip(it, NeedsChipKind.QUICK) }
-            out += NeedsChip("Other…", NeedsChipKind.OTHER)
-            return out
-        }
+    /** Stop while the agent runs, else Mark done for a pinned chat, else Reopen. */
+    val topAction: TopAction get() = when { isLive -> TopAction.STOP; pinned -> TopAction.DONE; else -> TopAction.REOPEN }
 
     /** What the list draws: thinking only when switched on, a tool result only when its tool call is unfolded. */
     val visibleMessages: List<MessageEntry>
@@ -127,12 +129,21 @@ class ChatViewModel(
     private var toastSeq = 0L
     private var olderPossible = true
 
+
     /** Text waiting for the "Start a new chat" toast action. */
     private var pendingNewChatText: String? = null
 
     init {
         repo.open(id)
-        viewModelScope.launch { repo.detail(id).collect { d -> _state.update { it.copy(detail = d) } } }
+        viewModelScope.launch {
+            repo.detail(id).collect { d ->
+                _state.update { it.copy(detail = d) }
+            }
+        }
+        viewModelScope.launch {
+            val list = runCatching { repo.models() }.getOrNull().orEmpty()
+            if (list.isNotEmpty()) _state.update { it.copy(models = list) }
+        }
         viewModelScope.launch {
             repo.messages(id).collect { list ->
                 val sorted = list.sortedBy { it.at }
@@ -141,7 +152,7 @@ class ChatViewModel(
                 _state.update { st ->
                     st.copy(
                         messages = sorted, hasOlder = olderPossible && sorted.isNotEmpty(),
-                        pending = st.pending.filterNot { p -> p.status != PendingMsg.Status.FAILED && p.text.trim().replace(Regex("\\s+"), " ") in userTexts },
+                        pending = st.pending.filterNot { p -> p.status != PendingMsg.Status.FAILED && landed(p, userTexts) },
                     )
                 }
             }
@@ -154,29 +165,43 @@ class ChatViewModel(
         repo.close(id)
     }
 
+
     // ---- composer ----
 
     fun setComposer(text: String) = _state.update { it.copy(composer = text) }
 
     fun send() {
         val text = _state.value.composer.trim()
-        if (text.isEmpty()) return
+        val images = _state.value.attachments
+        if (text.isEmpty() && images.isEmpty()) return
         viewModelScope.launch {
             if (!gate.confirm("Send to the chat")) return@launch
-            sendPending(text, Sources.PHONE)
+            sendPending(text, Sources.PHONE, images = images)
         }
     }
 
+    fun addImages(picked: List<ComposerImage>) = _state.update { s ->
+        val room = MAX_COMPOSER_IMAGES - s.attachments.size
+        if (picked.size > room) toast("At most $MAX_COMPOSER_IMAGES photos per message")
+        s.copy(attachments = s.attachments + picked.take(room.coerceAtLeast(0)))
+    }
+
+    fun removeImage(imageId: String) = _state.update { s -> s.copy(attachments = s.attachments.filterNot { it.id == imageId }) }
+
+    fun imageError(message: String) = toast(message)
+
     // The message appears in the chat at once with a status (sending → sent / waiting for Mac / failed),
     // and the composer clears straight away.
-    private suspend fun sendPending(text: String, source: String, reuseId: String? = null) {
+    private suspend fun sendPending(text: String, source: String, reuseId: String? = null, images: List<ComposerImage> = emptyList()) {
         val pid = reuseId ?: java.util.UUID.randomUUID().toString()
         _state.update { s ->
             val others = s.pending.filterNot { it.id == pid }
-            s.copy(pending = others + PendingMsg(pid, text, PendingMsg.Status.SENDING, source = source),
-                composer = if (s.composer.trim() == text) "" else s.composer)
+            val sentIds = images.map { it.id }.toSet()
+            s.copy(pending = others + PendingMsg(pid, text, PendingMsg.Status.SENDING, source = source, images = images),
+                composer = if (s.composer.trim() == text) "" else s.composer,
+                attachments = s.attachments.filterNot { it.id in sentIds })
         }
-        val r = safe { repo.send(id, text, source) }
+        val r = safe { repo.send(id, text, source, images.map { it.attachment }) }
         val status = when (r) {
             is SendResult.Sent, SendResult.Duplicate -> PendingMsg.Status.SENT
             is SendResult.Queued -> PendingMsg.Status.QUEUED
@@ -189,7 +214,7 @@ class ChatViewModel(
 
     fun retryPending(pid: String) {
         val p = _state.value.pending.firstOrNull { it.id == pid } ?: return
-        viewModelScope.launch { sendPending(p.text, p.source, reuseId = pid) }
+        viewModelScope.launch { sendPending(p.text, p.source, reuseId = pid, images = p.images) }
     }
 
     fun deletePending(pid: String) = _state.update { s -> s.copy(pending = s.pending.filterNot { it.id == pid }) }
@@ -243,36 +268,24 @@ class ChatViewModel(
 
     fun dismissToast() = _state.update { it.copy(toast = null) }
 
-    // ---- needs-you ----
-
-    /** Answers the first open question with the option label, or with free [text]. */
-    fun answer(option: QuestionOption?, text: String?) {
-        val reply = option?.label ?: text?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        val questionId = _state.value.question?.id
-        viewModelScope.launch {
-            if (!gate.confirm("Answer the chat")) return@launch
-            _state.update { it.copy(sending = true) }
-            val r = safe { repo.answer(id, questionId, reply, Sources.PHONE) }
-            _state.update { it.copy(sending = false) }
-            commandToast(r, "Answered")
-        }
-    }
-
-    /** The "quick:" chip: answers the open question when there is one, else sends it as a reply. */
-    fun quickReply(text: String) {
-        if (_state.value.question != null) {
-            answer(null, text)
-            return
-        }
-        viewModelScope.launch {
-            if (!gate.confirm("Send to the chat")) return@launch
-            _state.update { it.copy(sending = true) }
-            val r = safe { repo.send(id, text, Sources.PHONE) }
-            handleSend(r, text)
-        }
-    }
-
     fun stop() = command("Stop the chat", "Stopped") { repo.stop(id) }
+
+    /** Switch this chat's model: the label changes at once and goes back if the Mac says no. */
+    fun changeModel(model: String) {
+        val before = _state.value.modelOverride
+        if (model == _state.value.modelId) return
+        _state.update { it.copy(modelOverride = model) }
+        viewModelScope.launch {
+            when (val r = safe { repo.setModel(id, model) }) {
+                is SendResult.Sent, SendResult.Duplicate, is SendResult.Queued ->
+                    toast("Switched to ${ModelCatalog.label(_state.value.models, model.ifEmpty { null })}")
+                is SendResult.Failed -> {
+                    _state.update { it.copy(modelOverride = before) }
+                    toast(r.message.ifBlank { "Could not switch the model" })
+                }
+            }
+        }
+    }
 
     fun done() = command("Mark the chat done", "Marked done") { repo.done(id) }
 
@@ -421,4 +434,18 @@ class ChatViewModel(
         const val QUEUED = "Queued — the Mac is off, it will be sent when it is back"
         const val START_NEW_CHAT = "Start a new chat"
     }
+}
+
+private fun norm(t: String) = t.trim().replace(Regex("\\s+"), " ")
+
+/**
+ * Has this pending message reached the transcript? Plain text matches exactly; a message with
+ * photos arrives as "[Image #1] <text>" plus a footer of paths, so match on that shape instead.
+ */
+internal fun landed(p: PendingMsg, userTexts: Set<String>): Boolean {
+    val t = norm(p.text)
+    if (p.images.isEmpty()) return t in userTexts
+    val markers = (1..p.images.size).joinToString(" ") { "[Image #$it]" }
+    val head = if (t.isEmpty()) markers else "$markers $t"
+    return userTexts.any { it.startsWith(head) && "I attached" in it }
 }
