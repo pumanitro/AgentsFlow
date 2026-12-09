@@ -12,6 +12,8 @@
  *   • delegate   — ask Peers Flow (over the bridge socket) to spawn a tracked,
  *                  watchable peer session; falls back to a headless `claude -p`
  *                  when run outside the app (no bridge socket).
+ *   • delegation_status — is an earlier delegation still running; its final
+ *                  result once it finished (bridge only).
  *   • open_file  — bring a file up in the app's file view (bridge only).
  *   • whoami     — this session's identity: machine, peer, conversation/session ids.
  *   • add_remote_peer — track a directory on another machine (ssh), like the app's form.
@@ -45,6 +47,8 @@ import {
   buildDelegatePrompt,
   chatKindFromEnv,
   buildRegistry,
+  clampDelegateTimeout,
+  delegationRunningNote,
   localBinPath,
   readDirectoriesFromStore,
   mayNotify,
@@ -71,6 +75,11 @@ const CHAT_KIND = chatKindFromEnv(process.env);
 const DEPTH = Number.parseInt(process.env.PEERSFLOW_DELEGATION_DEPTH || '0', 10) || 0;
 const MAX_DEPTH = 1;
 const PROTOCOL_VERSION = '2025-06-18';
+// How often an in-flight `delegate` reports progress. Claude Code stops waiting
+// for an MCP tool call that has sent "no response or progress" for 1800 s; a
+// `notifications/progress` resets that idle timer, so a peer that works for
+// hours no longer loses its caller at the 30-minute mark.
+const HEARTBEAT_MS = Number.parseInt(process.env.PEERSFLOW_DELEGATE_HEARTBEAT_MS || '', 10) || 60_000;
 
 function log(...args: unknown[]): void {
   // stderr only — stdout is reserved for JSON-RPC.
@@ -99,6 +108,24 @@ function sendError(id: JsonRpcId, code: number, message: string): void {
 }
 function textContent(text: string, isError = false): Record<string, unknown> {
   return { content: [{ type: 'text', text }], isError };
+}
+
+/**
+ * Keep a long tool call alive: a `notifications/progress` every HEARTBEAT_MS,
+ * addressed with the `progressToken` the caller put in `params._meta`. MCP
+ * allows progress only for a request that carried a token, so without one this
+ * does nothing. Returns the function that stops it.
+ */
+function startHeartbeat(progressToken: unknown, describe: () => string): () => void {
+  if (typeof progressToken !== 'string' && typeof progressToken !== 'number') return () => {};
+  const startedAt = Date.now();
+  let beats = 0;
+  const timer = setInterval(() => {
+    beats += 1;
+    const mins = Math.round((Date.now() - startedAt) / 60_000);
+    send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: beats, message: `${describe()} (${mins} min)` } });
+  }, HEARTBEAT_MS);
+  return () => clearInterval(timer);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +445,8 @@ interface DelegateArgs {
 function bridgeRequest(
   req: Record<string, unknown>,
   guardMs: number,
+  // Interim `progress` frames the app sends before the result (delegate only).
+  onFrame?: (frame: Record<string, unknown>) => void,
 ): Promise<Record<string, unknown> | null> {
   return new Promise((resolve) => {
     const sock = net.connect(BRIDGE_SOCK);
@@ -434,14 +463,19 @@ function bridgeRequest(
     sock.on('connect', () => { sock.write(`${JSON.stringify(req)}\n`); });
     sock.on('data', (chunk: string) => {
       buf += chunk;
-      const nl = buf.indexOf('\n');
-      if (nl < 0) return;
-      clearTimeout(guard);
-      try {
-        const msg = JSON.parse(buf.slice(0, nl)) as { envelope?: Record<string, unknown> };
-        finish(msg.envelope ?? null);
-      } catch {
-        finish(null);
+      let nl: number;
+      while (!settled && (nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        try {
+          const msg = JSON.parse(line) as { type?: string; envelope?: Record<string, unknown> };
+          if (msg.type === 'progress') { onFrame?.(msg as Record<string, unknown>); continue; }
+          clearTimeout(guard);
+          finish(msg.envelope ?? null);
+        } catch {
+          clearTimeout(guard);
+          finish(null);
+        }
       }
     });
     sock.on('error', (e) => { clearTimeout(guard); log('bridge connect error', (e as Error).message); finish(null); });
@@ -461,6 +495,7 @@ function runBridgeDelegate(
   deliverable: string,
   timeoutMs: number,
   provider?: 'claude' | 'codex',
+  onFrame?: (frame: Record<string, unknown>) => void,
 ): Promise<Record<string, unknown> | null> {
   return bridgeRequest(
     {
@@ -472,9 +507,12 @@ function runBridgeDelegate(
       goal,
       deliverable,
       timeoutMs,
+      // Ask for the spawned conversation's id up front (an older app ignores this).
+      progress: true,
     },
     // Allow the full delegation timeout plus headroom for spawn + result harvest.
     timeoutMs + 60_000,
+    onFrame,
   );
 }
 
@@ -550,16 +588,36 @@ function writeArtifact(envelope: Record<string, unknown>, dirName: string): stri
   }
 }
 
-async function toolDelegate(rawArgs: DelegateArgs): Promise<Record<string, unknown>> {
+interface DelegationStatusArgs { conversationId?: unknown; conversation_id?: unknown }
+
+/** `delegation_status`: ask the app whether a delegated chat is still running, and for its result. */
+async function toolDelegationStatus(raw: DelegationStatusArgs): Promise<Record<string, unknown>> {
+  const fail = (error: string) => textContent(JSON.stringify({ status: 'failure', error }, null, 2), true);
+  const given = typeof raw.conversationId === 'string' ? raw.conversationId : typeof raw.conversation_id === 'string' ? raw.conversation_id : '';
+  const conversationId = given.trim();
+  if (!conversationId) return fail('`conversationId` is required: the one the `delegate` result carried.');
+  if (!BRIDGE_SOCK) return fail('Checking a delegation requires the Peers Flow app (this session has no app bridge).');
+  const envelope = await bridgeRequest(
+    { type: 'delegation_status', id: `${Date.now()}-${process.pid}`, rootConversationId: ROOT_CONVERSATION_ID, conversationId },
+    45_000,
+  );
+  if (!envelope) return fail('Peers Flow did not respond. The delegation itself is not affected: ask again in a moment, and do not delegate again.');
+  // This server can be newer than the running app (it is re-staged from every build, the app only on restart).
+  if (envelope.status === 'failure' && /not supported by this Peers Flow$/.test(String(envelope.error))) {
+    return fail('The running Peers Flow app is older than this tool and cannot report on delegations until it is restarted. The delegated chat is unaffected and visible in the app; do not delegate again.');
+  }
+  return textContent(JSON.stringify(envelope, null, 2), envelope.status === 'failure');
+}
+
+async function toolDelegate(rawArgs: DelegateArgs, progressToken?: unknown): Promise<Record<string, unknown>> {
   if (rawArgs.provider !== undefined && rawArgs.provider !== 'claude' && rawArgs.provider !== 'codex') return textContent('Unknown agent provider', true);
   const provider = rawArgs.provider as 'claude' | 'codex' | undefined;
   const directoryToken = typeof rawArgs.directory === 'string' ? rawArgs.directory : '';
   const goal = typeof rawArgs.goal === 'string' ? rawArgs.goal : '';
   const deliverable = typeof rawArgs.deliverable === 'string' ? rawArgs.deliverable : '';
-  const timeoutMs =
-    typeof rawArgs.timeout_ms === 'number' && rawArgs.timeout_ms > 0
-      ? Math.min(rawArgs.timeout_ms, 30 * 60 * 1000)
-      : 5 * 60 * 1000;
+  // Up to 6 hours. This used to be silently cut to 30 minutes, after which a
+  // peer that was still working was reported as failed.
+  const timeoutMs = clampDelegateTimeout(rawArgs.timeout_ms);
 
   if (!directoryToken || !goal) {
     return textContent(
@@ -577,7 +635,37 @@ async function toolDelegate(rawArgs: DelegateArgs): Promise<Record<string, unkno
   // PEERSFLOW_BRIDGE_SOCK, so headless/test runs skip straight to the fallback.
   if (BRIDGE_SOCK) {
     log(`delegating "${directoryToken}" via bridge — timeout ${timeoutMs}ms`);
-    const envelope = await runBridgeDelegate(directoryToken, goal, deliverable, timeoutMs, provider);
+    // What the app said it spawned, kept so a lost connection is not a lost delegation.
+    let spawned: Record<string, unknown> | null = null;
+    const stopHeartbeat = startHeartbeat(progressToken, () =>
+      spawned ? `${directoryToken} is working — conversation ${String(spawned.conversationId)}` : `${directoryToken} is working`);
+    let envelope: Record<string, unknown> | null;
+    try {
+      envelope = await runBridgeDelegate(directoryToken, goal, deliverable, timeoutMs, provider, (frame) => { spawned = frame; });
+    } finally {
+      stopHeartbeat();
+    }
+    const started = spawned as Record<string, unknown> | null;
+    if (!envelope && started && typeof started.conversationId === 'string') {
+      // The app spawned the peer, then the connection to it went away before the
+      // result (a reverse-forwarded socket rarely survives hours). The peer is
+      // still running in the app — say so instead of reporting a failure.
+      const lost = {
+        status: 'running',
+        directory: started.directory ?? directoryToken,
+        goal,
+        conversationId: started.conversationId,
+        sessionId: started.sessionId ?? null,
+        note: `The connection to Peers Flow dropped while waiting. ${delegationRunningNote(started.conversationId)}`,
+        error: null,
+      };
+      return textContent(JSON.stringify({ ...lost, watchable: true, artifactPath: writeArtifact(lost, String(lost.directory)) }, null, 2), false);
+    }
+    // An app from before 2026-12-09 reports a peer that outlived the wait as this
+    // failure, though it never stops the peer. Same answer as a current app gives.
+    if (envelope && envelope.status === 'failure' && typeof envelope.conversationId === 'string' && /^peer timed out after \d+ms$/.test(String(envelope.error))) {
+      envelope = { ...envelope, status: 'running', summary: '(still running)', deliverable: null, error: null, note: delegationRunningNote(envelope.conversationId) };
+    }
     if (envelope) {
       const artifactPath = writeArtifact(envelope, String(envelope.directory || directoryToken));
       // `watchable: true` — this ran as a tracked app session with a sub-peer row.
@@ -590,7 +678,14 @@ async function toolDelegate(rawArgs: DelegateArgs): Promise<Record<string, unkno
   }
 
   if (provider === 'codex') return textContent('Codex delegation requires the running Peers Flow app.', true);
-  return runInlineDelegate(directoryToken, goal, deliverable, timeoutMs, false);
+  // Headless run: the peer is our own `claude -p` child, killed when the wait
+  // runs out, so a timeout there really is a failure (nothing is left running).
+  const stopHeartbeat = startHeartbeat(progressToken, () => `${directoryToken} is working`);
+  try {
+    return await runInlineDelegate(directoryToken, goal, deliverable, timeoutMs, false);
+  } finally {
+    stopHeartbeat();
+  }
 }
 
 /**
@@ -752,7 +847,12 @@ async function handleToolsCall(id: JsonRpcId, params: Record<string, unknown>): 
       return;
     }
     if (name === 'delegate') {
-      sendResult(id, await toolDelegate(args as DelegateArgs));
+      const meta = params._meta as { progressToken?: unknown } | undefined;
+      sendResult(id, await toolDelegate(args as DelegateArgs, meta?.progressToken));
+      return;
+    }
+    if (name === 'delegation_status') {
+      sendResult(id, await toolDelegationStatus(args as DelegationStatusArgs));
       return;
     }
     if (name === 'open_file') {

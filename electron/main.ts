@@ -104,9 +104,9 @@ import {
 } from './claude-cli';
 import { ensureWorkspaceTrusted } from './workspace-trust';
 import { applyRemoteJobState, getLastAgentRows, refreshNow, setPollerForeground, startPoller, stopPoller, syncWatchers, unwatchConversation, watchConversation, watcherStats } from './poller';
-import { bridgeSocketPath, buildBootstrapSystemPrompt, getMcpServerInfo, writeMcpConfigForConversation, writeRemoteMcpConfig } from './mcp-bridge';
-import { buildDelegatePrompt, buildRegistry, mayNotify, NOTIFY_REFUSED, renderRegistryMarkdown, resolveChatKind } from './registry';
-import { startPeersBridge, type AddLocalPeerRequest, type AddRemotePeerRequest, type RemovePeerRequest, type DelegateRequest, type HelloRequest, type ListPeersRequest, type NotifyRequest, type OpenFileRequest, type PeersBridge, type RoutinesRequest, type WhoamiRequest, type MobileRequest, type ConnectSessionRequest } from './delegation-bridge';
+import { bridgeSocketPath, buildBootstrapSystemPrompt, delegationsDir, getMcpServerInfo, writeMcpConfigForConversation, writeRemoteMcpConfig } from './mcp-bridge';
+import { buildDelegatePrompt, buildRegistry, clampDelegateTimeout, delegationRunningNote, mayNotify, NOTIFY_REFUSED, renderRegistryMarkdown, resolveChatKind } from './registry';
+import { startPeersBridge, type AddLocalPeerRequest, type AddRemotePeerRequest, type RemovePeerRequest, type DelegateRequest, type DelegationStatusRequest, type HelloRequest, type ListPeersRequest, type NotifyRequest, type OpenFileRequest, type PeersBridge, type RoutinesRequest, type WhoamiRequest, type MobileRequest, type ConnectSessionRequest } from './delegation-bridge';
 import { planConnect, connectAttachOpts, transcriptProbeArgv, expandLauncher } from './connect-session';
 import { resolveTrackedDirectory } from './local-peers';
 import { RemoteHosts, setRemoteHosts } from './remote/remote-hosts';
@@ -662,6 +662,7 @@ app.whenReady().then(() => {
       onMobile: handleMobile,
       onNotify: handleNotify,
       onHello: handleHello,
+      onDelegationStatus: handleDelegationStatus,
     });
   } catch (err) {
     console.error('[agentsflow] failed to start peers bridge', err);
@@ -2817,10 +2818,15 @@ const FINISHED_STATES = new Set(['done', 'completed', 'failed', 'error']);
  * tool blocks on this so the root agent gets a result it can rely on — while the
  * user can attach and watch the very same session live.
  */
+type DelegationOutcome = { status: 'success' | 'failure' | 'running'; result: string; sessionId: string; error?: string };
+
 async function waitForDelegationCompletion(
   conversationId: string,
   timeoutMs: number,
-): Promise<{ status: 'success' | 'failure'; result: string; sessionId: string; error?: string }> {
+  // Nobody is blocked on the answer (the late-result watcher): check every 15 s
+  // and ride the app's own poller instead of forcing a `claude agents` each time.
+  passive = false,
+): Promise<DelegationOutcome> {
   const start = Date.now();
   const minRunMs = 2500; // don't declare "done" on a momentary startup blip
   let lastResult = '';
@@ -2829,8 +2835,10 @@ async function waitForDelegationCompletion(
   // (see the transcript fallback below).
   let quietPolls = 0;
   while (Date.now() - start < timeoutMs) {
-    await new Promise((r) => setTimeout(r, 1200));
-    if (store.getConversation(conversationId)?.provider !== 'codex') {
+    // Quick answers are caught fast; a long run (waits now go up to 6 h) is
+    // polled at the app's own 5 s cadence instead of 1.2 s for hours.
+    await new Promise((r) => setTimeout(r, passive ? 15_000 : Date.now() - start > 60_000 ? 5000 : 1200));
+    if (!passive && store.getConversation(conversationId)?.provider !== 'codex') {
       try { await refreshNow(); } catch { /* retry on transient CLI failure */ }
     }
     const conv = store.getConversations().find((c) => c.id === conversationId);
@@ -2884,7 +2892,109 @@ async function waitForDelegationCompletion(
       quietPolls = 0;
     }
   }
-  return { status: 'failure', result: lastResult, sessionId: lastSessionId, error: `peer timed out after ${timeoutMs}ms` };
+  // The wait ran out and nothing said the peer stopped: its row is still live
+  // in the app. That is not a failure — reporting one made a caller retry and
+  // start a second agent in the same directory (2026-12-09). The caller is told
+  // it is still running and collects the result through `delegation_status`.
+  return { status: 'running', result: lastResult, sessionId: lastSessionId };
+}
+
+// ----- Delegation results that outlive the caller's wait ----------------------
+
+/** delegations/<conversationId>.json: the final envelope of a delegated chat. */
+function delegationResultPath(conversationId: string): string | null {
+  return /^[A-Za-z0-9_-]{1,80}$/.test(conversationId) ? path.join(delegationsDir(), `${conversationId}.json`) : null;
+}
+
+function persistDelegationEnvelope(envelope: Record<string, unknown>): void {
+  const file = delegationResultPath(String(envelope.conversationId || ''));
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(envelope, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[agentsflow][delegate] could not persist the final envelope', { conversationId: envelope.conversationId, error: (err as Error)?.message ?? err });
+  }
+}
+
+function readDelegationEnvelope(conversationId: string): Record<string, unknown> | null {
+  const file = delegationResultPath(conversationId);
+  if (!file) return null;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>; } catch { return null; }
+}
+
+/** The envelope `delegate` returns, from the delegated chat's row and how its run ended. */
+function delegationEnvelope(conv: Conversation, outcome: DelegationOutcome, goal?: string): Record<string, unknown> {
+  const running = outcome.status === 'running';
+  return {
+    status: outcome.status,
+    directory: conv.displayName,
+    directoryPath: conv.directoryPath,
+    goal: goal ?? conv.title,
+    summary: running ? '(still running)' : (outcome.result || '').split(/\r?\n/).slice(0, 8).join('\n') || '(no textual result)',
+    deliverable: running ? null : outcome.result,
+    conversationId: conv.id,
+    sessionId: outcome.sessionId || conv.sessionId,
+    durationMs: Math.max(0, Date.now() - (Date.parse(conv.createdAt) || Date.now())),
+    error: outcome.error ?? null,
+    ...(running ? { note: delegationRunningNote(conv.id) } : {}),
+  };
+}
+
+// Delegations whose caller stopped waiting while the peer kept working. Each is
+// watched until it settles (a day at most), then its final envelope is persisted.
+const lateDelegations = new Map<string, Promise<void>>();
+const LATE_DELEGATION_WATCH_MS = 24 * 60 * 60 * 1000;
+
+function watchLateDelegation(conversationId: string, goal?: string): void {
+  if (lateDelegations.has(conversationId)) return;
+  const watch = waitForDelegationCompletion(conversationId, LATE_DELEGATION_WATCH_MS, true)
+    .then((outcome) => {
+      const conv = store.getConversation(conversationId);
+      if (!conv || outcome.status === 'running') return;
+      persistDelegationEnvelope(delegationEnvelope(conv, outcome, goal));
+      console.log('[agentsflow][delegate] late result persisted', { conversationId, status: outcome.status });
+    })
+    .catch((err) => { console.warn('[agentsflow][delegate] late watch failed', { conversationId, error: (err as Error)?.message ?? err }); })
+    .finally(() => { lateDelegations.delete(conversationId); });
+  lateDelegations.set(conversationId, watch);
+}
+
+/**
+ * `delegation_status`: is a delegated chat still running, and if it finished,
+ * its final envelope. Works for a delegation this process is not watching (the
+ * app was restarted since, or it predates this build): a short probe settles a
+ * chat that already finished, anything else is reported as running and watched.
+ */
+async function handleDelegationStatus(req: DelegationStatusRequest): Promise<Record<string, unknown>> {
+  const conversationId = (req.conversationId || '').trim();
+  if (!conversationId) return { status: 'failure', error: '`conversationId` is required (the one the `delegate` result carried).' };
+  const saved = readDelegationEnvelope(conversationId);
+  if (saved) return { status: 'finished', conversationId, sessionId: saved.sessionId ?? null, envelope: saved };
+  const conv = store.getConversation(conversationId);
+  if (!conv) return { status: 'failure', conversationId, error: 'Unknown delegation: no such conversation in Peers Flow, and no saved result for it.' };
+  if (!conv.delegatedByConversationId) return { status: 'failure', conversationId, error: 'That conversation is not a delegation.' };
+  if (!lateDelegations.has(conversationId)) {
+    const outcome = await waitForDelegationCompletion(conversationId, 12_000);
+    const now = store.getConversation(conversationId) ?? conv;
+    if (outcome.status !== 'running') {
+      const envelope = delegationEnvelope(now, outcome);
+      persistDelegationEnvelope(envelope);
+      return { status: 'finished', conversationId, sessionId: envelope.sessionId, envelope };
+    }
+    watchLateDelegation(conversationId);
+  }
+  const live = store.getConversation(conversationId) ?? conv;
+  return {
+    status: 'running',
+    conversationId,
+    sessionId: live.sessionId || null,
+    directory: live.displayName,
+    goal: live.title,
+    state: live.state,
+    startedAt: live.createdAt,
+    note: 'Still running. Ask again later; do not delegate the same goal again.',
+  };
 }
 
 /**
@@ -2905,7 +3015,7 @@ async function readDelegateTranscript(conv: Conversation): Promise<string | null
   return file ? fs.promises.readFile(file, 'utf8') : null;
 }
 
-async function handleDelegate(req: DelegateRequest): Promise<Record<string, unknown>> {
+async function handleDelegate(req: DelegateRequest, progress?: (frame: Record<string, unknown>) => void): Promise<Record<string, unknown>> {
   const dirs = store.getDirectories();
   const token = (req.directory || '').trim();
   const lower = token.toLowerCase();
@@ -2928,7 +3038,6 @@ async function handleDelegate(req: DelegateRequest): Promise<Record<string, unkn
   const parent = store.getConversation(req.rootConversationId);
   if (!parent || parent.delegatedByConversationId) return { status: 'failure', error: 'Delegation requires a root conversation and is limited to one hop.' };
   if (req.provider && req.provider !== 'claude' && req.provider !== 'codex') return { status: 'failure', error: 'Unknown agent provider' };
-  const started = Date.now();
   const prompt = buildDelegatePrompt(req.goal, req.deliverable || '');
   const spawn = await spawnConversation({
     dir,
@@ -2944,19 +3053,20 @@ async function handleDelegate(req: DelegateRequest): Promise<Record<string, unkn
     delegatedByConversationId: req.rootConversationId || undefined,
   });
 
-  const outcome = await waitForDelegationCompletion(spawn.conversationId, req.timeoutMs);
-  return {
-    status: outcome.status,
-    directory: dir.displayName,
-    directoryPath: dir.path,
-    goal: req.goal,
-    summary: (outcome.result || '').split(/\r?\n/).slice(0, 8).join('\n') || '(no textual result)',
-    deliverable: outcome.result,
-    conversationId: spawn.conversationId,
-    sessionId: outcome.sessionId || spawn.sessionId,
-    durationMs: Date.now() - started,
-    error: outcome.error ?? null,
-  };
+  // Tell the caller which chat this is before the (possibly hours-long) wait:
+  // if its connection drops mid-wait it can still ask `delegation_status`.
+  progress?.({ conversationId: spawn.conversationId, sessionId: spawn.sessionId, directory: dir.displayName });
+
+  const outcome = await waitForDelegationCompletion(spawn.conversationId, clampDelegateTimeout(req.timeoutMs));
+  const conv = store.getConversation(spawn.conversationId);
+  // Removed mid-run (the wait already answered 'failure'): nothing to key a result on.
+  if (!conv) {
+    return { status: outcome.status, directory: dir.displayName, directoryPath: dir.path, goal: req.goal, summary: '(no textual result)', deliverable: outcome.result, conversationId: spawn.conversationId, sessionId: outcome.sessionId || spawn.sessionId, error: outcome.error ?? null };
+  }
+  const envelope = delegationEnvelope(conv, { ...outcome, sessionId: outcome.sessionId || spawn.sessionId }, req.goal);
+  if (outcome.status === 'running') watchLateDelegation(spawn.conversationId, req.goal);
+  else persistDelegationEnvelope(envelope);
+  return envelope;
 }
 
 /**

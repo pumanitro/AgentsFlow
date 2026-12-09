@@ -95,10 +95,28 @@ export const TOOL_DEFS = [
         },
         timeout_ms: {
           type: 'number',
-          description: 'Max time to wait for the peer, in milliseconds. Default 300000 (5 minutes).',
+          description: 'Max time to wait for the peer, in milliseconds. Default 300000 (5 minutes), maximum 21600000 (6 hours). If the peer is still working when the wait runs out, the result has status "running" (not a failure) and carries its conversationId: collect the result later with delegation_status and do NOT delegate the same goal again.',
         },
       },
       required: ['directory', 'goal'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delegation_status',
+    title: 'Check on a delegation',
+    description:
+      'Check on a peer you delegated to earlier, by the `conversationId` its `delegate` result carried. Returns status "running" while the peer is still working, or "finished" with the peer\'s final result envelope (status, summary, deliverable, sessionId). Call this when `delegate` came back with status "running", or when a `delegate` call was cut off before its result arrived — never start the same delegation a second time just to find out.',
+    usage: 'delegation_status({ conversationId })',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: {
+          type: 'string',
+          description: 'The `conversationId` from the `delegate` result (also shown by the app on the delegated chat).',
+        },
+      },
+      required: ['conversationId'],
       additionalProperties: false,
     },
   },
@@ -360,6 +378,21 @@ export const TOOL_DEFS = [
     },
   },
 ] as const;
+
+// How long `delegate` may wait for a peer. Shared by the MCP server (which
+// clamps the caller's `timeout_ms`) and the app's bridge (which clamps again,
+// so an older or foreign server cannot ask for an unbounded wait).
+export const DELEGATE_DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+export const DELEGATE_MAX_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+export function clampDelegateTimeout(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+    ? Math.min(raw, DELEGATE_MAX_TIMEOUT_MS)
+    : DELEGATE_DEFAULT_TIMEOUT_MS;
+}
+/** What a caller is told when its wait ran out but the peer is still working. */
+export function delegationRunningNote(conversationId: string): string {
+  return `The peer is STILL RUNNING: this is not a failure and nothing was lost. Do not delegate the same goal again (that would start a second agent in the same directory). Collect the result later with delegation_status({ conversationId: "${conversationId}" }).`;
+}
 
 export type ToolDef = (typeof TOOL_DEFS)[number];
 
@@ -624,6 +657,9 @@ export function renderBootstrapPrompt(reg: Registry, self?: SelfInfo, kind: Chat
   );
   lines.push(
     '- The peer shares **none** of your context: make the `goal` self-contained and state the exact `deliverable` you need back.',
+  );
+  lines.push(
+    `- A long delegation can outlast your wait (\`timeout_ms\`, at most 6 hours). The result then has status "running" and a \`conversationId\`: the peer is still working. Collect its result later with \`${qualifiedToolName('delegation_status')}\`; never delegate the same goal again, that starts a second agent in the same directory.`,
   );
   lines.push("- Prefer delegating over reaching into another peer's files directly.");
   lines.push(

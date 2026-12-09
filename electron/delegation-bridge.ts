@@ -21,10 +21,17 @@
  *   • notify    — raise a notification in the app's bell (the `notify` tool).
  *   • hello     — the MCP server announcing it started, so main can stamp the
  *                 chat as having its Peers Flow tools (Conversation.mcpReadyAt).
+ *   • delegation_status — is an earlier delegation still running, and if it
+ *                 finished, its final envelope (the `delegation_status` tool).
  *
  * Protocol: newline-delimited JSON, one request per connection.
  *   → { type, id, rootConversationId, ... }
  *   ← { type: 'result', id, envelope }
+ * A delegate request that sets `progress: true` may first get interim frames
+ *   ← { type: 'progress', id, ... }
+ * (the spawned conversation's id, so a caller whose connection drops during a
+ * long wait still knows what to ask `delegation_status` about). They are only
+ * sent on request: an older MCP server takes the first line as the result.
  */
 import * as net from 'net';
 import * as fs from 'fs';
@@ -39,7 +46,12 @@ export interface DelegateRequest {
   goal: string;
   deliverable: string;
   timeoutMs: number;
+  // The caller reads interim `progress` frames before the result (see above).
+  progress?: boolean;
 }
+
+// The `delegation_status` tool: `conversationId` is the delegated chat's id.
+export interface DelegationStatusRequest { type: 'delegation_status'; id: string; rootConversationId: string; conversationId: string }
 
 export interface OpenFileRequest {
   type: 'open_file';
@@ -132,7 +144,8 @@ export interface HelloRequest { type: 'hello'; id: string; rootConversationId: s
 export type BridgeEnvelope = Record<string, unknown>;
 
 export interface BridgeHandlers {
-  onDelegate: (req: DelegateRequest) => Promise<BridgeEnvelope>;
+  // `progress` sends an interim frame to the caller; a no-op unless it asked for them.
+  onDelegate: (req: DelegateRequest, progress: (frame: Record<string, unknown>) => void) => Promise<BridgeEnvelope>;
   onOpenFile: (req: OpenFileRequest) => Promise<BridgeEnvelope>;
   // Optional so an app build that does not serve them yet still type-checks;
   // the router answers a clean failure instead of misrouting to delegate.
@@ -146,9 +159,10 @@ export interface BridgeHandlers {
   onMobile?: (req: MobileRequest) => Promise<BridgeEnvelope>;
   onNotify?: (req: NotifyRequest) => Promise<BridgeEnvelope>;
   onHello?: (req: HelloRequest) => Promise<BridgeEnvelope>;
+  onDelegationStatus?: (req: DelegationStatusRequest) => Promise<BridgeEnvelope>;
 }
 
-type BridgeRequest = DelegateRequest | OpenFileRequest | ListPeersRequest | WhoamiRequest | AddRemotePeerRequest | AddLocalPeerRequest | RemovePeerRequest | ConnectSessionRequest | RoutinesRequest | MobileRequest | NotifyRequest | HelloRequest;
+type BridgeRequest = DelegateRequest | OpenFileRequest | ListPeersRequest | WhoamiRequest | AddRemotePeerRequest | AddLocalPeerRequest | RemovePeerRequest | ConnectSessionRequest | RoutinesRequest | MobileRequest | NotifyRequest | HelloRequest | DelegationStatusRequest;
 
 function unsupported(type: string): Promise<BridgeEnvelope> {
   return Promise.resolve({ status: 'failure', error: `${type} not supported by this Peers Flow` });
@@ -221,7 +235,15 @@ export function startPeersBridge(
           run = handlers.onNotify ? handlers.onNotify(req as NotifyRequest) : unsupported('notify');
         } else if (req.type === 'hello') {
           run = handlers.onHello ? handlers.onHello(req as HelloRequest) : unsupported('hello');
-        } else if (req.type === undefined || req.type === 'delegate') run = handlers.onDelegate(req as DelegateRequest);
+        } else if (req.type === 'delegation_status') {
+          run = handlers.onDelegationStatus ? handlers.onDelegationStatus(req as DelegationStatusRequest) : unsupported('delegation_status');
+        } else if (req.type === undefined || req.type === 'delegate') {
+          const wantsProgress = (req as DelegateRequest).progress === true;
+          run = handlers.onDelegate(req as DelegateRequest, (frame) => {
+            if (!wantsProgress) return;
+            try { sock.write(`${JSON.stringify({ ...frame, type: 'progress', id: req!.id })}\n`); } catch { /* socket gone */ }
+          });
+        }
         // A type this build does not know (a newer MCP server talking to an
         // older app) must fail cleanly, never spawn an agent as a "delegate".
         else run = unsupported(String((req as { type?: unknown }).type));

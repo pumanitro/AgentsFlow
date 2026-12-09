@@ -14,13 +14,15 @@ import * as path from 'path';
 // __dirname at runtime is dist/electron/electron/mcp, next to the compiled server.
 const SERVER = path.join(__dirname, 'agentsflow-mcp-server.js');
 
-interface Rpc { id?: number; result?: Record<string, unknown>; error?: unknown }
+interface Rpc { id?: number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: unknown }
 
 /** Minimal JSON-RPC client over a child's stdio. stdout must be protocol-only. */
 class Client {
   private buf = '';
   private waiters = new Map<number, (m: Rpc) => void>();
   readonly nonProtocol: string[] = [];
+  // Server → client notifications (no id), e.g. the delegate heartbeat.
+  readonly notifications: Rpc[] = [];
   private next = 1;
   constructor(readonly child: ChildProcessWithoutNullStreams) {
     child.stdout.setEncoding('utf8');
@@ -34,6 +36,7 @@ class Client {
         try { m = JSON.parse(line); } catch { this.nonProtocol.push(line); continue; }
         if (m.jsonrpc !== '2.0') { this.nonProtocol.push(line); continue; }
         if (typeof m.id === 'number') this.waiters.get(m.id)?.(m);
+        else this.notifications.push(m);
       }
     });
   }
@@ -81,12 +84,29 @@ describe('MCP server on a remote host (bridge, no store)', () => {
         if (nl < 0) return;
         const req = JSON.parse(buf.slice(0, nl)) as { type: string; id: string };
         received.push(req);
+        if (req.type === 'delegate') {
+          // Like the app: name the spawned chat first, answer when the wait ends.
+          const directory = (req as { directory?: string }).directory;
+          if ((req as { progress?: boolean }).progress) c.write(`${JSON.stringify({ type: 'progress', id: req.id, conversationId: 'conv-d1', sessionId: 's-d1', directory })}\n`);
+          // 'legacy': an app build from before the fix, which called a live peer a failure.
+          if (directory === 'legacy') { c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope: { status: 'failure', directory, conversationId: 'conv-old', sessionId: 's-old', summary: '(no textual result)', deliverable: '', error: 'peer timed out after 1800000ms' } })}\n`); return; }
+          // 'drop': the connection goes away mid-wait (a forwarded socket over ssh).
+          if (directory === 'drop') { setTimeout(() => c.destroy(), 60); return; }
+          setTimeout(() => {
+            c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope: { status: 'running', directory, conversationId: 'conv-d1', sessionId: 's-d1', summary: '(still running)', deliverable: null, error: null } })}\n`);
+          }, directory === 'slow' ? 260 : 0);
+          return;
+        }
+        if (req.type === 'delegation_status') {
+          c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope: { status: 'finished', conversationId: (req as { conversationId?: string }).conversationId, envelope: { status: 'success', deliverable: '42' } } })}\n`);
+          return;
+        }
         const envelope = req.type === 'list_peers' ? { status: 'success', markdown: '# Peers Flow — peer registry\n\nfrom the bridge' } : req.type === 'whoami' ? WHOAMI : req.type === 'add_remote_peer' ? { status: 'success', peer: { displayName: 'studio' } } : req.type === 'add_local_peer' ? { status: 'success', peer: { id: 'd-1', displayName: 'arrow', path: (req as { path?: string }).path } } : req.type === 'remove_peer' ? { status: 'success', removed: { id: 'd-1', displayName: 'arrow' } } : req.type === 'routines' ? { status: (req as { op?: string }).op === 'delete' ? 'failure' : 'success', op: (req as { op?: string }).op } : req.type === 'notify' ? { status: 'success', id: 'n-1' } : req.type === 'connect_session' ? { status: 'success', conversationId: 'c-new', reused: false } : { status: 'failure', error: 'unexpected' };
         c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope })}\n`);
       });
     });
     await new Promise<void>((r) => server.listen(sock, r));
-    client = startServer({ PEERSFLOW_BRIDGE_SOCK: sock, PEERSFLOW_REMOTE: '1' });
+    client = startServer({ PEERSFLOW_BRIDGE_SOCK: sock, PEERSFLOW_REMOTE: '1', PEERSFLOW_DELEGATE_HEARTBEAT_MS: '40', PEERSFLOW_DELEGATIONS_DIR: path.join(dir, 'delegations') });
     routine = startServer({ PEERSFLOW_BRIDGE_SOCK: sock, PEERSFLOW_REMOTE: '1', PEERSFLOW_CHAT_KIND: 'routine' });
   });
 
@@ -114,13 +134,13 @@ describe('MCP server on a remote host (bridge, no store)', () => {
   test('tools/list of a casual chat has whoami, the add/remove peer tools and the routine tools, but no notify', async () => {
     const r = await client.call('tools/list');
     const tools = r.result!.tools as { name: string }[];
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
   });
 
   test('tools/list of a routine chat includes notify', async () => {
     const r = await routine.call('tools/list');
     const tools = r.result!.tools as { name: string; inputSchema: { required?: string[] } }[];
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'notify', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'notify', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
     assert.deepEqual(tools.find((t) => t.name === 'notify')!.inputSchema.required, ['title', 'level']);
   });
 
@@ -244,6 +264,70 @@ describe('MCP server on a remote host (bridge, no store)', () => {
     assert.equal(reqs[0].rootConversationId, 'conv-1');
   });
 
+  test('a long delegate keeps the call alive with progress notifications and honours a 4 h timeout', async () => {
+    const before = client.notifications.length;
+    const r = textOf(await client.call('tools/call', { name: 'delegate', arguments: { directory: 'slow', goal: 'g', timeout_ms: 14_400_000 }, _meta: { progressToken: 'tok-1' } }));
+    const beats = client.notifications.slice(before).filter((n) => n.method === 'notifications/progress');
+    assert.ok(beats.length >= 2, `expected at least 2 heartbeats, got ${beats.length}`);
+    assert.ok(beats.every((n) => n.params!.progressToken === 'tok-1'));
+    assert.deepEqual(beats.map((n) => n.params!.progress), beats.map((_, i) => i + 1));
+    assert.match(String(beats[0].params!.message), /slow is working — conversation conv-d1/);
+    // The wait ran out with the peer alive: "running", not an error, with the id to collect it by.
+    assert.equal(r.isError, false);
+    const env = JSON.parse(r.text);
+    assert.equal(env.status, 'running');
+    assert.equal(env.conversationId, 'conv-d1');
+    const req = received.find((q) => q.type === 'delegate' && q.directory === 'slow')!;
+    assert.equal(req.timeoutMs, 14_400_000); // was silently cut to 1 800 000
+    assert.equal(req.progress, true);
+    // Nothing keeps beating once the call has answered.
+    const after = client.notifications.length;
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(client.notifications.length, after);
+  });
+
+  test('delegate without a progress token sends no notifications, and caps the wait at 6 h', async () => {
+    const before = client.notifications.length;
+    const r = textOf(await client.call('tools/call', { name: 'delegate', arguments: { directory: 'slow', goal: 'cap', timeout_ms: 999_999_999 } }));
+    assert.equal(r.isError, false);
+    assert.equal(client.notifications.length, before);
+    assert.equal(received.find((q) => q.type === 'delegate' && q.goal === 'cap')!.timeoutMs, 6 * 60 * 60 * 1000);
+  });
+
+  test('a bridge connection lost mid-wait is "running" with the conversation id, never a failure', async () => {
+    const r = textOf(await client.call('tools/call', { name: 'delegate', arguments: { directory: 'drop', goal: 'g' } }));
+    assert.equal(r.isError, false);
+    const env = JSON.parse(r.text);
+    assert.equal(env.status, 'running');
+    assert.equal(env.conversationId, 'conv-d1');
+    assert.equal(env.sessionId, 's-d1');
+    assert.match(env.note, /connection to Peers Flow dropped/);
+    assert.match(env.note, /delegation_status\(\{ conversationId: "conv-d1" \}\)/);
+  });
+
+  test('an older app\'s "peer timed out" for a live peer is reported as running, not as a failure', async () => {
+    const r = textOf(await client.call('tools/call', { name: 'delegate', arguments: { directory: 'legacy', goal: 'g' } }));
+    assert.equal(r.isError, false);
+    const env = JSON.parse(r.text);
+    assert.equal(env.status, 'running');
+    assert.equal(env.error, null);
+    assert.equal(env.conversationId, 'conv-old');
+    assert.match(env.note, /delegation_status\(\{ conversationId: "conv-old" \}\)/);
+  });
+
+  test('delegation_status asks the bridge by conversation id; a missing id asks nothing', async () => {
+    const before = received.length;
+    const bad = textOf(await client.call('tools/call', { name: 'delegation_status', arguments: {} }));
+    assert.equal(bad.isError, true);
+    assert.equal(received.length, before);
+    const r = textOf(await client.call('tools/call', { name: 'delegation_status', arguments: { conversationId: 'conv-d1' } }));
+    assert.equal(r.isError, false);
+    assert.deepEqual(JSON.parse(r.text), { status: 'finished', conversationId: 'conv-d1', envelope: { status: 'success', deliverable: '42' } });
+    const req = received.find((q) => q.type === 'delegation_status')!;
+    assert.equal(req.conversationId, 'conv-d1');
+    assert.equal(req.rootConversationId, 'conv-1');
+  });
+
   test('list_peers is answered by the bridge', async () => {
     const r = textOf(await client.call('tools/call', { name: 'list_peers', arguments: {} }));
     assert.equal(r.isError, false);
@@ -297,6 +381,9 @@ describe('MCP server with no bridge', () => {
     const cs = textOf(await client.call('tools/call', { name: 'connect_session', arguments: { peer: 'bcfc', sessionId: 's', title: 't' } }));
     assert.equal(cs.isError, true);
     assert.match(cs.text, /Connecting a session requires the Peers Flow app/);
+    const ds = textOf(await client.call('tools/call', { name: 'delegation_status', arguments: { conversationId: 'c' } }));
+    assert.equal(ds.isError, true);
+    assert.match(ds.text, /Checking a delegation requires the Peers Flow app/);
   });
 
   test('whoami falls back to what the process can see', async () => {

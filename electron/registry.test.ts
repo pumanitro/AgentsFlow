@@ -13,6 +13,8 @@ import {
   buildPeerInfo,
   buildRegistry,
   chatKindFromEnv,
+  clampDelegateTimeout,
+  delegationRunningNote,
   renderBootstrapPrompt,
   renderRegistryMarkdown,
   resolveChatKind,
@@ -188,5 +190,24 @@ describe('connect_session tool', () => {
     }
     const names = TOOL_DEFS.map((t) => t.name);
     assert.equal(names.indexOf('connect_session'), names.indexOf('remove_peer') + 1);
+  });
+});
+
+describe('delegate wait limit', () => {
+  test('honours the caller up to 6 hours, defaults to 5 minutes', () => {
+    assert.equal(clampDelegateTimeout(14_400_000), 14_400_000); // 4 h, once cut to 30 min
+    assert.equal(clampDelegateTimeout(999_999_999), 6 * 60 * 60 * 1000);
+    for (const bad of [undefined, null, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, '60000']) assert.equal(clampDelegateTimeout(bad), 5 * 60 * 1000);
+  });
+
+  test('the "still running" note names the tool and the conversation to collect', () => {
+    const note = delegationRunningNote('conv-7');
+    assert.match(note, /STILL RUNNING/);
+    assert.match(note, /delegation_status\(\{ conversationId: "conv-7" \}\)/);
+  });
+
+  test('delegation_status is listed for every chat and the bootstrap prompt explains "running"', () => {
+    assert.ok(toolDefsFor('chat').some((t) => t.name === 'delegation_status'));
+    assert.match(renderBootstrapPrompt(buildRegistry([])), /status "running"[^\n]*mcp__peersflow__delegation_status/);
   });
 });

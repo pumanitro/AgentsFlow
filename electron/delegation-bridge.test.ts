@@ -40,7 +40,13 @@ async function waitListening(b: PeersBridge): Promise<void> {
 describe('delegation bridge with every handler', () => {
   const seen: string[] = [];
   const handlers: BridgeHandlers = {
-    onDelegate: async (r) => { seen.push(`delegate:${r.directory}`); return { status: 'success', via: 'delegate' }; },
+    onDelegate: async (r, progress) => {
+      seen.push(`delegate:${r.directory}`);
+      // Always offered; the bridge forwards it only to a caller that asked.
+      progress({ conversationId: 'conv-d', sessionId: 's-d', directory: r.directory });
+      return { status: 'success', via: 'delegate' };
+    },
+    onDelegationStatus: async (r) => { seen.push(`delegation_status:${r.conversationId}`); return { status: 'running', conversationId: r.conversationId }; },
     onOpenFile: async (r) => { seen.push(`open_file:${r.file}`); return { status: 'success', via: 'open_file' }; },
     onListPeers: async (r) => { seen.push(`list_peers:${r.rootConversationId}`); return { status: 'success', markdown: '# peers' }; },
     onWhoami: async (r) => { seen.push(`whoami:${r.rootConversationId}`); return { status: 'success', host: 'patryk@h', remote: true }; },
@@ -143,8 +149,29 @@ describe('delegation bridge with every handler', () => {
     }
   });
 
+  test('a delegate that asked for progress gets the spawned conversation first, then the result', async () => {
+    const lines = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
+      const c = net.connect(sock);
+      let buf = '';
+      c.setEncoding('utf8');
+      c.on('connect', () => c.write(`${JSON.stringify({ type: 'delegate', id: 'd3', rootConversationId: 'c', directory: 'long', goal: 'g', deliverable: '', timeoutMs: 1, progress: true })}\n`));
+      c.on('data', (d: string) => { buf += d; });
+      c.on('close', () => resolve(buf.split('\n').filter(Boolean).map((l) => JSON.parse(l))));
+      c.on('error', reject);
+    });
+    assert.deepEqual(lines, [
+      { conversationId: 'conv-d', sessionId: 's-d', directory: 'long', type: 'progress', id: 'd3' },
+      { type: 'result', id: 'd3', envelope: { status: 'success', via: 'delegate' } },
+    ]);
+  });
+
+  test('delegation_status routes to its handler with the conversation id', async () => {
+    const r = await ask(JSON.stringify({ type: 'delegation_status', id: 'ds1', rootConversationId: 'conv-9', conversationId: 'conv-d' }));
+    assert.deepEqual(r, { type: 'result', id: 'ds1', envelope: { status: 'running', conversationId: 'conv-d' } });
+  });
+
   test('every request reached exactly its handler', () => {
-    assert.deepEqual(seen, ['delegate:arrow', 'delegate:legacy', 'open_file:README.md', 'list_peers:conv-9', 'whoami:conv-9', 'add_remote_peer:patryk@h:/p', 'add_local_peer:/p/arrow:true', 'remove_peer:arrow', 'connect_session:bcfc:s-1:true:x --', 'routines:create:{"name":"Reddit daily"}', 'notify:conv-9:{"title":"  Timesheet  ","level":"action","questions":[{"text":"Days off?","kind":"yesno","extra":1}]}', 'hello:conv-9:4242:2026-10-23T05:57:00.000Z']);
+    assert.deepEqual(seen, ['delegate:arrow', 'delegate:legacy', 'open_file:README.md', 'list_peers:conv-9', 'whoami:conv-9', 'add_remote_peer:patryk@h:/p', 'add_local_peer:/p/arrow:true', 'remove_peer:arrow', 'connect_session:bcfc:s-1:true:x --', 'routines:create:{"name":"Reddit daily"}', 'notify:conv-9:{"title":"  Timesheet  ","level":"action","questions":[{"text":"Days off?","kind":"yesno","extra":1}]}', 'hello:conv-9:4242:2026-10-23T05:57:00.000Z', 'delegate:long', 'delegation_status:conv-d']);
   });
 });
 
@@ -182,6 +209,8 @@ describe('delegation bridge without the optional handlers', () => {
     assert.deepEqual(h.envelope, { status: 'failure', error: 'hello not supported by this Peers Flow' });
     const cs = await askOn(JSON.stringify({ type: 'connect_session', id: 'cs', rootConversationId: 'c', peer: 'p', sessionId: 's', title: 't' }));
     assert.deepEqual(cs.envelope, { status: 'failure', error: 'connect_session not supported by this Peers Flow' });
+    const ds = await askOn(JSON.stringify({ type: 'delegation_status', id: 'ds', rootConversationId: 'c', conversationId: 'x' }));
+    assert.deepEqual(ds.envelope, { status: 'failure', error: 'delegation_status not supported by this Peers Flow' });
     assert.equal(delegated, 0);
   });
 
