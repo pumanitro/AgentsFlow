@@ -52,7 +52,7 @@ class NewChatViewModelTest {
         val vm = draft(r)
         assertEquals("lisa", vm.state.value.peerId)
         assertEquals("LISA", vm.state.value.agentName)
-        assertEquals(emptyList<String>(), r.base.skillRequests)
+        assertEquals(listOf("lisa"), r.base.skillRequests)
     }
 
     @Test fun savedVoicePeerBeatsLisa() = runTest(dispatcher) {

@@ -144,12 +144,12 @@ class ChatViewModelTest {
         assertFalse(vm.state.value.sending)
     }
 
-    @Test fun modelLabelComesFromSummaryAndNoSkillsAreFetched() = runTest(dispatcher) {
+    @Test fun modelLabelComesFromSummaryAndAgentSkillsAreFetched() = runTest(dispatcher) {
         val repo = repo()
         repo.base.details.value = repo.base.details.value.mapValues { (_, d) -> d.copy(summary = d.summary.copy(model = "opus")) }
         val vm = chat(repo)
         assertEquals("Opus", vm.state.value.modelLabel)
-        assertEquals(emptyList<String>(), repo.base.skillRequests)
+        assertEquals(listOf("p1"), repo.base.skillRequests.distinct())
     }
 
     @Test fun defaultModelLabelWhenSummaryHasNone() = runTest(dispatcher) {

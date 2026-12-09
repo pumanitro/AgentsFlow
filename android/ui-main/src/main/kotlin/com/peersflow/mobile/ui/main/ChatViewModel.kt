@@ -73,6 +73,8 @@ data class ChatUiState(
     val models: List<ModelOption> = ModelCatalog.FALLBACK,
     /** A model picked on the phone, shown at once; null ⇒ the Mac's summary is the truth. */
     val modelOverride: String? = null,
+    /** Slash commands + skills of this chat's agent, for the composer's "/" list. */
+    val skills: List<com.peersflow.mobile.wire.SkillSummary> = emptyList(),
 ) {
     /** Id of the chat's current model ("" = the Mac's default). */
     val modelId: String get() = modelOverride ?: detail?.summary?.model.orEmpty()
@@ -136,8 +138,17 @@ class ChatViewModel(
     init {
         repo.open(id)
         viewModelScope.launch {
+            var skillsFor: String? = null
             repo.detail(id).collect { d ->
                 _state.update { it.copy(detail = d) }
+                val peer = d?.summary?.peerId
+                if (peer != null && peer != skillsFor) {
+                    skillsFor = peer
+                    launch {
+                        val list = runCatching { repo.skills(peer) }.getOrNull().orEmpty()
+                        _state.update { it.copy(skills = list) }
+                    }
+                }
             }
         }
         viewModelScope.launch {

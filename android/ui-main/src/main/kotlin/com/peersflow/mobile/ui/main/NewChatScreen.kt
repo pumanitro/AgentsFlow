@@ -89,7 +89,7 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
     }
 
     // The shared composer reads a ChatUiState; the draft fills only the parts it uses.
-    val composerState = ChatUiState(composer = state.text, connection = state.connection, recording = state.recording, sending = state.sending)
+    val composerState = ChatUiState(composer = state.text, connection = state.connection, recording = state.recording, sending = state.sending, skills = state.skills)
     val composerActions = ComposerActions(
         onText = actions.onText, onSend = actions.onSend, onMicDown = actions.onMicDown, onMicUp = actions.onMicUp,
         onMicCancel = actions.onMicCancel, onCancelConfirm = {}, onEditConfirm = {}, onStop = {}, onDone = {}, onReopen = {},

@@ -56,6 +56,7 @@
     <string name="chat_remove_photo">Remove photo</string>
     <string name="chat_send">Send</string>
     <string name="chat_mic">Hold to talk</string>
+    <string name="chat_skills_header">Skills and commands</string>
     <string name="chat_mac_off">Mac off — messages will be queued</string>
     <string name="chat_listening">Listening…</string>
     <string name="chat_sending_in">sending in %1$d…</string>

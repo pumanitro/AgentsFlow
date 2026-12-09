@@ -1,5 +1,10 @@
 package com.peersflow.mobile.ui.main
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import com.peersflow.mobile.wire.SkillSummary
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -135,6 +140,16 @@ internal fun Composer(
             )
         }
         RecordingLine(state.recording, actions)
+        // "/" at the start of the word under the cursor opens the agent's skills, like the desktop menu.
+        val slash = slashToken(field)
+        if (slash != null && state.skills.isNotEmpty()) {
+            SkillList(state.skills, slash.second) { skill ->
+                val text = field.text.replaceRange(slash.first, field.selection.start, skill.invocation + " ")
+                val cursor = slash.first + skill.invocation.length + 1
+                field = TextFieldValue(text, TextRange(cursor))
+                actions.onText(text)
+            }
+        }
         AttachmentStrip(state.attachments, actions.onRemoveImage)
         val canSend = state.composer.isNotBlank() || state.attachments.isNotEmpty()
         Column(
@@ -178,10 +193,64 @@ internal fun Composer(
                 }
                 info?.invoke()
                 Spacer(Modifier.width(8.dp))
+                // Mic stays in reach while typing (dictate more), Send joins it once there is something to send.
+                MicButton(state.recording, actions)
                 if (canSend) {
+                    Spacer(Modifier.width(4.dp))
                     SendButton(actions.onSend)
-                } else {
-                    MicButton(state.recording, actions)
+                }
+            }
+        }
+    }
+}
+
+/** The "/" word under the cursor: its start index and the query after the slash; null when none. */
+internal fun slashToken(v: TextFieldValue): Pair<Int, String>? {
+    if (!v.selection.collapsed) return null
+    val at = v.selection.start
+    val before = v.text.substring(0, at)
+    val start = before.lastIndexOfAny(charArrayOf(' ', '\n', '\t')) + 1
+    val word = before.substring(start)
+    if (!word.startsWith("/") || word.length > 40) return null
+    return start to word.drop(1)
+}
+
+/** Skills matching [query]: name prefix first, then name/description contains. */
+internal fun matchSkills(skills: List<SkillSummary>, query: String): List<SkillSummary> {
+    val q = query.lowercase()
+    if (q.isEmpty()) return skills.sortedBy { it.name.lowercase() }
+    val (pre, rest) = skills.partition { it.name.lowercase().startsWith(q) || it.invocation.lowercase().removePrefix("/").startsWith(q) }
+    val loose = rest.filter { it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
+    return pre.sortedBy { it.name.lowercase() } + loose
+}
+
+/** Pop-up list over the box, one row per skill: invocation bold, its description under it. */
+@Composable
+private fun SkillList(skills: List<SkillSummary>, query: String, onPick: (SkillSummary) -> Unit) {
+    val hits = remember(skills, query) { matchSkills(skills, query) }
+    if (hits.isEmpty()) return
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp)
+            .background(UiColors.surface, shape).border(1.5.dp, UiColors.outline, shape)
+            .testTag("chat_skill_list"),
+    ) {
+        Text(
+            stringResource(R.string.chat_skills_header), color = UiColors.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp),
+        )
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 264.dp)) {
+            items(hits, key = { it.invocation + it.scope }) { sk ->
+                Column(
+                    Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { onPick(sk) }
+                        .padding(horizontal = 16.dp, vertical = 8.dp).testTag("chat_skill_row"),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(sk.invocation, color = UiColors.onBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                    if (sk.description.isNotBlank()) {
+                        Text(sk.description, color = UiColors.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

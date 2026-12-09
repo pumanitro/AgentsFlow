@@ -45,6 +45,7 @@ data class NewChatUiState(
     val sending: Boolean = false,
     val toast: Toast? = null,
     val exit: NewChatExit? = null,
+    val skills: List<com.peersflow.mobile.wire.SkillSummary> = emptyList(),
 ) {
     val peer: PeerSummary? get() = peers.firstOrNull { it.id == peerId }
     val agentName: String get() = peer?.name.orEmpty()
@@ -101,7 +102,12 @@ class NewChatViewModel(
     }
 
     private fun setPeer(peerId: String?) {
-        _state.update { it.copy(peerId = peerId) }
+        if (peerId == _state.value.peerId && _state.value.skills.isNotEmpty()) return
+        _state.update { it.copy(peerId = peerId, skills = emptyList()) }
+        if (peerId != null) viewModelScope.launch {
+            val list = runCatching { repo.skills(peerId) }.getOrNull().orEmpty()
+            _state.update { if (it.peerId == peerId) it.copy(skills = list) else it }
+        }
     }
 
 
