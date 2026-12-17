@@ -618,6 +618,7 @@ app.whenReady().then(() => {
   // first: the Keeper reads its level.
   guard.startGuard(guardDeps);
   keeper.startKeeper(keeperDeps);
+  console.log('[agentsflow][keeper] auto-yes at startup:', store.getAutoApprove() ? 'on' : 'off');
   services.startServices(servicesDeps);
   // Install + self-test the Claude Code guards (mass-kill, cookies, second Chrome, memory
   // admission) and the kill shims every chat gets on PATH. PEERSFLOW_HOOKGUARDS=0 for test instances.
@@ -1977,8 +1978,9 @@ function isRunContract(v: unknown): v is RunContract {
 
 ipcMain.handle('autoApprove:get', () => store.getAutoApprove());
 ipcMain.handle('autoApprove:set', (_e, on: boolean) => {
+  const was = store.getAutoApprove();
   const saved = store.setAutoApprove(on === true);
-  console.log('[agentsflow][keeper] auto-yes', saved ? 'on' : 'off');
+  console.log('[agentsflow][keeper] auto-yes', saved ? 'on' : 'off', `(was ${was ? 'on' : 'off'})`);
   if (saved) void keeper.runKeeperOnce(keeperDeps); // answer prompts already open
   return saved;
 });

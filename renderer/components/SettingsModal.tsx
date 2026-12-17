@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/ipc';
 import { useUIState } from '../lib/ui-state';
+import { readConfirmed, saveConfirmed } from '../../shared/confirmed-toggle';
 
 interface Props {
   onClose: () => void;
@@ -37,7 +38,27 @@ export default function SettingsModal({ onClose }: Props) {
   const [showProviderIcon, setShowProviderIcon] = useUIState('showProviderIcon');
   // Global Auto-yes lives in the main process (the Keeper reads it), not UI state.
   const [autoApprove, setAutoApprove] = useState(false);
-  useEffect(() => { void api().getAutoApprove?.().then((v) => setAutoApprove(!!v)); }, []);
+  // The switch only ever shows what the main process confirmed it saved.
+  const autoApproveBridge = () => {
+    const a = api();
+    const read = a.getAutoApprove ? () => a.getAutoApprove!() : undefined;
+    const save = a.setAutoApprove ? (on: boolean) => a.setAutoApprove!(on) : undefined;
+    return { read, save };
+  };
+  useEffect(() => {
+    let mounted = true;
+    void readConfirmed(autoApproveBridge().read).then((v) => { if (v !== null && mounted) setAutoApprove(v); });
+    return () => { mounted = false; };
+  }, []);
+  const onAutoApproveChange = (v: boolean) => {
+    const before = autoApprove;
+    setAutoApprove(v);
+    const { read, save } = autoApproveBridge();
+    void saveConfirmed(before, v, save, read).then((r) => {
+      setAutoApprove(r.value);
+      if (!r.saved) console.warn('Auto-yes setting was not saved. Restart Peers Flow and switch it again.');
+    });
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -76,7 +97,7 @@ export default function SettingsModal({ onClose }: Props) {
             label="Auto-yes to permission prompts"
             hint="Every chat: “Do you want to proceed?” is answered Yes automatically within ~30 s. Questions the agent asks you still wait."
             checked={autoApprove}
-            onChange={(v) => { setAutoApprove(v); void api().setAutoApprove?.(v).then((saved) => setAutoApprove(!!saved)); }}
+            onChange={onAutoApproveChange}
           />
         </div>
       </div>
