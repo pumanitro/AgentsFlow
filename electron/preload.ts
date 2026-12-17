@@ -130,6 +130,8 @@ const api: AgentsFlowApi = {
   setConversationContract: (id, contract) => ipcRenderer.invoke('convs:setContract', id, contract),
   getAutoApprove: () => ipcRenderer.invoke('autoApprove:get'),
   setAutoApprove: (on) => ipcRenderer.invoke('autoApprove:set', on),
+  getKeepAwake: () => ipcRenderer.invoke('keepAwake:get'),
+  setKeepAwake: (on) => ipcRenderer.invoke('keepAwake:set', on),
   getKeeperSnapshot: () => ipcRenderer.invoke('keeper:snapshot'),
   onKeeperUpdated: (cb) => {
     const listener = (_e: IpcRendererEvent, snapshot: KeeperSnapshot) => cb(snapshot);

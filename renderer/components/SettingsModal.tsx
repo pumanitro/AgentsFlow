@@ -50,6 +50,28 @@ export default function SettingsModal({ onClose }: Props) {
     void readConfirmed(autoApproveBridge().read).then((v) => { if (v !== null && mounted) setAutoApprove(v); });
     return () => { mounted = false; };
   }, []);
+  // "Don't turn off PC": main process keeps the Mac awake; on by default.
+  const [keepAwake, setKeepAwakeShown] = useState(true);
+  const keepAwakeBridge = () => {
+    const a = api();
+    const read = a.getKeepAwake ? () => a.getKeepAwake!() : undefined;
+    const save = a.setKeepAwake ? (on: boolean) => a.setKeepAwake!(on) : undefined;
+    return { read, save };
+  };
+  useEffect(() => {
+    let mounted = true;
+    void readConfirmed(keepAwakeBridge().read).then((v) => { if (v !== null && mounted) setKeepAwakeShown(v); });
+    return () => { mounted = false; };
+  }, []);
+  const onKeepAwakeChange = (v: boolean) => {
+    const before = keepAwake;
+    setKeepAwakeShown(v);
+    const { read, save } = keepAwakeBridge();
+    void saveConfirmed(before, v, save, read).then((r) => {
+      setKeepAwakeShown(r.value);
+      if (!r.saved) console.warn("Don't turn off PC setting was not saved. Restart Peers Flow and switch it again.");
+    });
+  };
   const onAutoApproveChange = (v: boolean) => {
     const before = autoApprove;
     setAutoApprove(v);
@@ -98,6 +120,12 @@ export default function SettingsModal({ onClose }: Props) {
             hint="Every chat: “Do you want to proceed?” is answered Yes automatically within ~30 s. Questions the agent asks you still wait."
             checked={autoApprove}
             onChange={onAutoApproveChange}
+          />
+          <ToggleRow
+            label="Don't turn off PC"
+            hint="Keeps this Mac awake (no idle sleep of the display, disk or system) while Peers Flow runs, so it can act as a server. Turn off to let it sleep normally."
+            checked={keepAwake}
+            onChange={onKeepAwakeChange}
           />
         </div>
       </div>

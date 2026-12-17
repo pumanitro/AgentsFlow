@@ -160,6 +160,7 @@ import { registerMobileIpc } from './mobile/ipc';
 import { parseDotenv, readMobileEnv } from './mobile/dev-mode';
 import type { MobileGateway } from './mobile/types';
 import { MOBILE_IPC, type MobileStatus } from '../shared/mobile';
+import * as keepAwake from './keep-awake';
 import { Account, AccountsSnapshot, AddAccountResult, MintTokenResult, AddRemoteRequest, AgentProvider, BridgeHealth, ChatKind, CodexModel, Conversation, FileEntry, GuardPins, PerfReportResult, PinnedDivider, PinnedItemRef, PinnedTodo, ProbeAccountResult, ProbeCodexResult, RemoteHostStatus, RemoteProbeResult, RotationPolicy, RunContract, SlashCommand, SpawnRequest, SwitchAccountResult, SwitchCodexResult, TrackedDirectory, UsageResult } from '../shared/types';
 
 const isDev = process.env.NODE_ENV === 'development';
@@ -618,6 +619,8 @@ app.whenReady().then(() => {
   // first: the Keeper reads its level.
   guard.startGuard(guardDeps);
   keeper.startKeeper(keeperDeps);
+  keepAwake.setKeepAwake(store.getKeepAwake());
+  console.log('[agentsflow][keep-awake] at startup:', store.getKeepAwake() ? 'on' : 'off');
   console.log('[agentsflow][keeper] auto-yes at startup:', store.getAutoApprove() ? 'on' : 'off');
   services.startServices(servicesDeps);
   // Install + self-test the Claude Code guards (mass-kill, cookies, second Chrome, memory
@@ -874,6 +877,7 @@ app.on('before-quit', () => {
   try { void mobileGateway?.stop().catch(() => undefined); } catch { /* ignore */ }
   wisprLearner.stopWisprLearner();
   keeper.stopKeeper();
+  keepAwake.setKeepAwake(false);
   guard.stopGuard();
   void services.stopServices();
   hookguards.stopHookGuards();
@@ -1975,6 +1979,14 @@ const RUN_CONTRACTS: readonly RunContract[] = ['once', 'until-done', 'forever'];
 function isRunContract(v: unknown): v is RunContract {
   return typeof v === 'string' && (RUN_CONTRACTS as readonly string[]).includes(v);
 }
+
+ipcMain.handle('keepAwake:get', () => store.getKeepAwake());
+ipcMain.handle('keepAwake:set', (_e, on: boolean) => {
+  const saved = store.setKeepAwake(on === true);
+  keepAwake.setKeepAwake(saved);
+  console.log('[agentsflow][keep-awake]', saved ? 'on' : 'off');
+  return saved;
+});
 
 ipcMain.handle('autoApprove:get', () => store.getAutoApprove());
 ipcMain.handle('autoApprove:set', (_e, on: boolean) => {

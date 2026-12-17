@@ -889,6 +889,8 @@ export interface AgentsFlowApi {
   setConversationContract?: (id: string, contract: RunContract) => Promise<void>; // 'convs:setContract'
   getAutoApprove?: () => Promise<boolean>; // 'autoApprove:get' — global Auto-yes (☰ Settings)
   setAutoApprove?: (on: boolean) => Promise<boolean>; // 'autoApprove:set'
+  getKeepAwake?: () => Promise<boolean>; // 'keepAwake:get' — "Don't turn off PC" (☰ Settings)
+  setKeepAwake?: (on: boolean) => Promise<boolean>; // 'keepAwake:set'
   getKeeperSnapshot?: () => Promise<KeeperSnapshot>; // 'keeper:snapshot'
   onKeeperUpdated?: (cb: (s: KeeperSnapshot) => void) => () => void; // push 'keeper:updated'
   getGuardSnapshot?: () => Promise<GuardSnapshot>; // 'guard:snapshot'

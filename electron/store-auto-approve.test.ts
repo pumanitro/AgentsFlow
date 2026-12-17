@@ -60,3 +60,18 @@ test('non-boolean value on disk reads as off', () => {
   assert.equal(store.getAutoApprove(), false);
   store.flushSync();
 });
+
+test('keep-awake: on by default, off survives a restart, non-boolean reads on', () => {
+  fs.writeFileSync(file, '{}');
+  store = restart();
+  assert.equal(store.getKeepAwake(), true);
+  assert.equal(store.setKeepAwake(false), false);
+  store.flushSync();
+  store = restart();
+  assert.equal(store.getKeepAwake(), false);
+  assert.equal(store.setKeepAwake(true), true);
+  store.flushSync();
+  store = restart();
+  assert.equal(store.getKeepAwake(), true);
+  store.flushSync();
+});
