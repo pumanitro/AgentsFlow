@@ -126,3 +126,17 @@ export function runStatusFromConversation(c: Pick<Conversation, 'state' | 'statu
   if (state === 'done' || state === 'completed' || status === 'completed') return 'success';
   return null;
 }
+
+// "Reminder", "przypomnienie", "przypomnij", … A reminder's prompt says so in its
+// opening words; deeper in, "remind him of the invoice" is only a step of a bigger job.
+const REMINDER_WORD = /\bremind(er|ers)?\b|przypom(n|in)/i;
+const REMINDER_PROMPT_HEAD = 100;
+
+/** A routine that only reminds the owner of something: its chat ending means the owner's turn, not that the matter is done. */
+export function isReminder(name: string, prompt: string): boolean {
+  return REMINDER_WORD.test(name) || REMINDER_WORD.test(prompt.trimStart().slice(0, REMINDER_PROMPT_HEAD));
+}
+
+/** Same question asked of a routine's chat: its title starts with the routine's name, its intent is the routine's prompt. */
+export const isReminderChat = (c: Pick<Conversation, 'chatKind' | 'title' | 'intent'>) =>
+  c.chatKind === 'routine' && isReminder(c.title || '', c.intent || '');

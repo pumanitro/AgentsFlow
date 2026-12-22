@@ -1,4 +1,5 @@
 import { Conversation } from '../../shared/types';
+import { isReminderChat } from '../../shared/routines';
 
 /**
  * Tailwind background class for a conversation's status dot.
@@ -6,10 +7,12 @@ import { Conversation } from '../../shared/types';
  *   UNLESS `treatAsLive` is set (delegated peer rows are intentionally unpinned
  *   for UI placement but should still reflect their real state: blue=working,
  *   amber=blocked, green=done).
+ * - A finished reminder routine still waits on the user: amber, not green,
+ *   until its chat is marked done.
  * - Otherwise reflects Claude's live state.
  */
 export function statusDotClass(
-  c: Pick<Conversation, 'pinned' | 'state' | 'status'>,
+  c: Pick<Conversation, 'pinned' | 'state' | 'status' | 'chatKind' | 'title' | 'intent'>,
   treatAsLive = false,
 ): string {
   if (!treatAsLive && !c.pinned) return 'bg-subtle';
@@ -23,7 +26,7 @@ export function statusDotClass(
   const status = (c.status || '').toLowerCase();
   if (state === 'working' || status === 'working' || status === 'busy') return 'bg-info animate-pulse';
   if (state === 'needs-input' || state === 'blocked' || status === 'needs-input' || status === 'waiting') return 'bg-warn animate-pulse';
-  if (state === 'done' || state === 'completed' || status === 'completed') return 'bg-ok';
+  if (state === 'done' || state === 'completed' || status === 'completed') return isReminderChat(c) ? 'bg-warn animate-pulse' : 'bg-ok';
   if (state === 'failed' || state === 'error' || status === 'failed') return 'bg-err';
   if (state === 'starting') return 'bg-muted animate-pulse';
   return 'bg-muted';
