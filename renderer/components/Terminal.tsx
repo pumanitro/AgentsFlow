@@ -6,6 +6,7 @@ import { decodeOsc52 } from '../../shared/terminal-osc52';
 import type { RemoteHostStatus } from '../../shared/types';
 import { splitReplay } from '../../shared/replay-chunks';
 import { chatOpenReport, FIRST_DATA_WAIT_MS } from '../../shared/chat-open';
+import { capLiveRegion } from '../../shared/xterm-live-region';
 
 interface Props {
   conversationId?: string;
@@ -277,9 +278,24 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
       // every render, so it stays off for the dozens of background terminals
       // and is enabled only for the one that currently has focus.
       let a11yOffTimer: number | null = null;
+      let a11yMirrorUnsafe = false;
       const setA11yMirror = (on: boolean) => {
+        if (on && a11yMirrorUnsafe) return;
         try {
           if (term.options.screenReaderMode !== on) term.options.screenReaderMode = on;
+          if (!on) return;
+          // The mode also collects every printed character until 21 line feeds
+          // have passed. A full-screen chat never sends one, so the collected
+          // text grew to the whole history and froze the window on each update.
+          const manager = (term as unknown as { _core?: { _accessibilityManager?: { value?: unknown } } })
+            ._core?._accessibilityManager?.value;
+          if (!capLiveRegion(manager)) {
+            // Without the limit the mirror can freeze the app: do without it.
+            a11yMirrorUnsafe = true;
+            term.options.screenReaderMode = false;
+            // eslint-disable-next-line no-console
+            console.warn('[agentsflow] xterm accessibility internals missing — screen mirror for dictation is off');
+          }
         } catch {}
       };
       const onFocusIn = () => {

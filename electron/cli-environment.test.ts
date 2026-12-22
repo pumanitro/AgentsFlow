@@ -24,6 +24,7 @@ test('kill shims lead the agent PATH exactly once, and off means unchanged', () 
   try {
     setKillShimDir(null);
     const before = agentEnvironment().PATH;
+    assert.equal(agentEnvironment().CLAUDE_CODE_DISABLE_MOUSE, '1', 'a click on a path must not open Claude Code\'s file pane');
     setKillShimDir('/x/shims');
     process.env.PATH = `/usr/bin:/x/shims:${saved ?? ''}`;
     const parts = (agentEnvironment().PATH ?? '').split(path.delimiter);

@@ -11,6 +11,7 @@ test('an automation launcher cannot downgrade the embedded terminal to monochrom
   assert.equal(env.COLORTERM, 'truecolor');
   assert.equal(env.CLICOLOR, '1');
   assert.equal(env.TERM_PROGRAM, 'PeersFlow');
+  assert.equal(env.CLAUDE_CODE_DISABLE_MOUSE, '1', 'a click on a path must not open Claude Code\'s file pane');
   assert.equal(env.NO_COLOR, undefined);
   assert.equal(env.FORCE_COLOR, undefined);
   assert.equal(env.CLICOLOR_FORCE, undefined);

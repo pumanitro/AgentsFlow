@@ -20,6 +20,8 @@ export function terminalEnvironment(source: NodeJS.ProcessEnv = process.env): Re
   env.CLICOLOR = '1';
   // Identify ourselves without triggering another terminal app's setup hooks.
   env.TERM_PROGRAM = 'PeersFlow';
+  // The app does its own wheel scrolling, selection and file links; Claude Code's mouse handling opens an unwanted file pane.
+  env.CLAUDE_CODE_DISABLE_MOUSE = '1';
   // Kill shims refuse misordered pkill / kill -1 before they reach the system; see guards/README.md.
   return withKillShims(withUtf8Locale(env));
 }

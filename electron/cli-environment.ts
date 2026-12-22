@@ -23,7 +23,8 @@ export function cliPath(current = process.env.PATH ?? '', home = os.homedir()): 
 process.env.PATH = cliPath();
 
 export function agentEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: cliPath(), TERM_PROGRAM: 'PeersFlow' };
+  // The app does its own wheel scrolling, selection and file links; Claude Code's mouse handling opens an unwanted file pane.
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: cliPath(), TERM_PROGRAM: 'PeersFlow', CLAUDE_CODE_DISABLE_MOUSE: '1' };
   // These identify the parent terminal/session; children have their own identity.
   for (const key of ['ELECTRON_RUN_AS_NODE', 'CLAUDECODE', 'CODEX_THREAD_ID', 'ITERM_SESSION_ID']) delete env[key];
   // Kill shims refuse misordered pkill / kill -1 before they reach the system; see guards/README.md.
