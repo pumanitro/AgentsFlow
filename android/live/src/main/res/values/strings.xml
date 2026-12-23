@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_title">Hi LISA</string>
+
+    <!-- State band -->
+    <string name="live_connecting">Connecting</string>
+    <string name="live_listening">Listening</string>
+    <string name="live_hearing_you">Hearing you</string>
+    <string name="live_speaking">LISA is speaking</string>
+    <string name="live_working">Working</string>
+    <string name="live_muted">Muted</string>
+    <string name="live_ended">Conversation ended</string>
+    <string name="live_failed">No live conversation</string>
+    <string name="live_seconds">%1$d s</string>
+
+    <!-- Line under the state band -->
+    <string name="live_hint_connecting">A short tone tells you when to talk.</string>
+    <string name="live_hint_open">Your microphone is open.</string>
+    <string name="live_hint_interrupt">Talk any time to interrupt.</string>
+    <string name="live_hint_muted">LISA cannot hear you.</string>
+    <string name="live_hint_working">Claude is working on your request.</string>
+    <string name="live_hint_task">Running on the Mac: %1$s</string>
+
+    <!-- Captions -->
+    <string name="live_you">You</string>
+    <string name="live_lisa">LISA</string>
+    <string name="live_you_empty">Your words appear here.</string>
+    <string name="live_lisa_empty">The answer appears here.</string>
+
+    <!-- Audio route -->
+    <string name="live_route_speaker">Loudspeaker</string>
+    <string name="live_route_earpiece">Earpiece</string>
+    <string name="live_route_wired">Headset</string>
+    <string name="live_route_bluetooth">Bluetooth</string>
+
+    <!-- Actions -->
+    <string name="live_mute">Mute</string>
+    <string name="live_mute_label">Mute the microphone</string>
+    <string name="live_unmute_label">Turn the microphone back on</string>
+    <string name="live_end">End</string>
+    <string name="live_hide_label">Hide this card and keep talking</string>
+    <string name="live_close">Close</string>
+    <string name="live_again">Talk again</string>
+    <string name="live_use_classic">Use classic Hi LISA</string>
+
+    <!-- Notification -->
+    <string name="live_channel">Live conversation</string>
+    <string name="live_notification_title">Talking to LISA</string>
+    <string name="live_notification_open">The microphone is open</string>
+    <string name="live_notification_muted">The microphone is muted</string>
+</resources>

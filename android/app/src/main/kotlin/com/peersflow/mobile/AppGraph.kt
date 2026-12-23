@@ -13,8 +13,12 @@ import com.peersflow.mobile.glue.AndroidNetLogger
 import com.peersflow.mobile.glue.AndroidVoiceLog
 import com.peersflow.mobile.glue.BiometricActionGate
 import com.peersflow.mobile.glue.internetReachable
+import com.peersflow.mobile.live.AndroidLiveServiceControl
+import com.peersflow.mobile.live.LiveTalkActivity
+import com.peersflow.mobile.live.LiveVoiceControllerImpl
 import com.peersflow.mobile.net.OkHttpApiClient
 import com.peersflow.mobile.net.OkHttpEventStream
+import com.peersflow.mobile.services.HiLisaActivity
 import com.peersflow.mobile.services.ServicesDeps
 import com.peersflow.mobile.services.ServicesHost
 import com.peersflow.mobile.voice.AudioCaptureSource
@@ -26,6 +30,10 @@ import com.peersflow.mobile.voice.OpenAiLiveStt
 import com.peersflow.mobile.voice.OpenAiRealtimeTts
 import com.peersflow.mobile.voice.TtsCache
 import com.peersflow.mobile.voice.VoiceEngineImpl
+import com.peersflow.mobile.voice.live.WebRtcLiveTransportFactory
+import com.peersflow.mobile.wake.SherpaWakeWordDetector
+import com.peersflow.mobile.wake.WakeHost
+import com.peersflow.mobile.wake.WakeWordControl
 import com.peersflow.mobile.wire.ActionGate
 import com.peersflow.mobile.wire.ApiClient
 import com.peersflow.mobile.wire.ApiResult
@@ -33,11 +41,15 @@ import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.EventStream
 import com.peersflow.mobile.wire.FlushReport
+import com.peersflow.mobile.wire.LiveVoiceController
+import com.peersflow.mobile.wire.LiveVoiceTransportFactory
 import com.peersflow.mobile.wire.OutcomesRepository
 import com.peersflow.mobile.wire.Outbox
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.VoiceEngine
+import com.peersflow.mobile.wire.VoiceHooks
+import com.peersflow.mobile.wire.WakeWordDetector
 import com.peersflow.mobile.wire.WireJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +72,9 @@ object AppGraph {
     lateinit var voice: VoiceEngine
     lateinit var gate: ActionGate
     lateinit var audio: AudioSource
+    lateinit var liveTransports: LiveVoiceTransportFactory
+    lateinit var live: LiveVoiceController
+    lateinit var wake: WakeWordDetector
 
     /** Extras beyond C5 that the host needs. */
     lateinit var scope: CoroutineScope
@@ -141,6 +156,19 @@ object AppGraph {
             override val audio get() = AppGraph.audio
             override val lastFlush get() = AppGraph.statusImpl.lastFlush
         }
+
+        liveTransports = WebRtcLiveTransportFactory(app, log = AndroidVoiceLog)
+        live = LiveVoiceControllerImpl(api, events, sessionImpl, liveTransports, scope, AndroidLiveServiceControl(app))
+        wake = SherpaWakeWordDetector(app)
+        WakeHost.set(sessionImpl, wake)
+        VoiceHooks.live = live
+        VoiceHooks.liveIntent = { ctx, source -> LiveTalkActivity.intent(ctx, source) }
+        VoiceHooks.classicIntent = { ctx, source, notice ->
+            HiLisaActivity.intent(ctx, source).apply { if (notice != null) putExtra("notice", notice) }
+        }
+        VoiceHooks.showAssistant = { false } // LisaVoiceInteractionService replaces this once the system binds it
+        VoiceHooks.syncWake = { ctx -> WakeWordControl.sync(ctx) }
+        VoiceHooks.wakeStatus = { ctx -> WakeWordControl.status(ctx) }
         initialized = true
     }
 

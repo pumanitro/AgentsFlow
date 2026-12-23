@@ -45,6 +45,36 @@ class EventCodecTest {
         assertEquals("""{"type":"ping"}""", EventCodec.ping())
     }
 
+    private fun live(event: String) = EventCodec.decode("""{"type":"voice.live","sessionId":"s1","at":"2026-12-22T10:00:00Z","event":$event}""")
+
+    @Test
+    fun voiceLiveDecodesEveryKind() {
+        val first = live("""{"kind":"state","state":"ready"}""")
+        assertEquals(ServerEvent.VoiceLive("s1", "2026-12-22T10:00:00Z", LiveVoiceEvent.State("ready", null)), first)
+        fun event(json: String) = (live(json) as ServerEvent.VoiceLive).event
+        assertEquals(LiveVoiceEvent.State("error", "gone"), event("""{"kind":"state","state":"error","detail":"gone"}"""))
+        assertEquals(
+            LiveVoiceEvent.Caption("assistant", " hej", 120, 341),
+            event("""{"kind":"caption","speaker":"assistant","delta":" hej","startMs":120,"endMs":340.6}"""),
+        )
+        assertEquals(
+            LiveVoiceEvent.Brain("started", "d1", 0, null, null),
+            event("""{"kind":"brain","phase":"started","delegationId":"d1","elapsedMs":0}"""),
+        )
+        assertEquals(
+            LiveVoiceEvent.Brain("task", "d1", 1500, "Fix it", "c9"),
+            event("""{"kind":"brain","phase":"task","delegationId":"d1","elapsedMs":1500,"text":"Fix it","conversationId":"c9"}"""),
+        )
+        assertEquals(LiveVoiceEvent.Closed("user", 62, 0.05), event("""{"kind":"closed","reason":"user","usageSec":61.7,"costUsd":0.05}"""))
+        assertEquals(LiveVoiceEvent.Closed("silence", null, null), event("""{"kind":"closed","reason":"silence","usageSec":null,"costUsd":null}"""))
+    }
+
+    @Test
+    fun voiceLiveOfAnUnknownKindDecodesToUnknown() {
+        val ev = live("""{"kind":"future","x":1}""")
+        assertTrue("$ev", ev is ServerEvent.Unknown && ev.type == "voice.live")
+    }
+
     @Test
     fun unknownTypeDecodesToUnknown() {
         val ev = EventCodec.decode("""{"type":"future.thing","x":1}""")

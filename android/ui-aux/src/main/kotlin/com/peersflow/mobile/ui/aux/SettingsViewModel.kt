@@ -11,7 +11,9 @@ import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.Session
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.VoiceEngine
+import com.peersflow.mobile.wire.VoiceHooks
 import com.peersflow.mobile.wire.VoicePrefs
+import com.peersflow.mobile.wire.WakeStatus
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,6 +31,7 @@ data class SettingsUiState(
     val connection: ConnectionState = ConnectionState.UNPAIRED,
     val health: ServerHealth? = null,
     val assistantHeld: Boolean = false,
+    val wakeStatus: WakeStatus = WakeStatus.OFF,
     val vocabularyCount: Int = 0,
     val effectiveVoicePeer: PeerSummary? = null,
 )
@@ -43,6 +46,7 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val held = MutableStateFlow(false)
+    private val wake = MutableStateFlow(WakeStatus.OFF)
     private val _unpaired = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val unpaired: SharedFlow<Unit> = _unpaired.asSharedFlow()
 
@@ -55,8 +59,8 @@ class SettingsViewModel(
         )
     }
 
-    val state: StateFlow<SettingsUiState> = combine(core, voice.vocabulary, held) { c, vocab, h ->
-        c.copy(vocabularyCount = vocab.size, assistantHeld = h)
+    val state: StateFlow<SettingsUiState> = combine(core, voice.vocabulary, held, wake) { c, vocab, h, w ->
+        c.copy(vocabularyCount = vocab.size, assistantHeld = h, wakeStatus = w)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())
 
     fun setVoicePeer(id: String?) = session.updatePrefs { it.copy(voicePeerId = id) }
@@ -66,6 +70,21 @@ class SettingsViewModel(
     fun setQuietHours(from: Int?, to: Int?) = session.updatePrefs { it.copy(quietFrom = from, quietTo = to) }
     fun setTtsVoice(name: String) = session.updatePrefs { it.copy(ttsVoice = name.trim().ifEmpty { "marin" }) }
     fun setLiveStt(on: Boolean) = session.updatePrefs { it.copy(liveStt = on) }
+
+    fun setLiveConversation(ctx: Context, on: Boolean) = setListening(ctx) { it.copy(liveConversation = on) }
+    fun setWakeWord(ctx: Context, on: Boolean) = setListening(ctx) { it.copy(wakeWord = on) }
+    fun setWakeOnBattery(ctx: Context, on: Boolean) = setListening(ctx) { it.copy(wakeOnBattery = on) }
+
+    /** Save, then let the wake word service start, stop or re-check itself. */
+    private fun setListening(ctx: Context, change: (VoicePrefs) -> VoicePrefs) {
+        session.updatePrefs(change)
+        VoiceHooks.syncWake?.invoke(ctx)
+        refreshWake(ctx)
+    }
+
+    fun refreshWake(ctx: Context) {
+        wake.value = VoiceHooks.wakeStatus?.invoke(ctx) ?: WakeStatus.OFF
+    }
 
     fun unpair() {
         session.clear()

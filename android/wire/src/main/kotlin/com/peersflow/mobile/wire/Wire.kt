@@ -1,6 +1,12 @@
 // Wire.kt
 package com.peersflow.mobile.wire
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlin.math.roundToLong
 
 object ConvStates { const val STARTING = "starting"; const val WORKING = "working"; const val BLOCKED = "blocked"; const val DONE = "done"; const val FAILED = "failed"; const val IDLE = "idle" }
 object Scopes { const val VIEW = "view"; const val TALK = "talk"; const val ADMIN = "admin" }
@@ -59,3 +65,24 @@ object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assis
 /** A slash command or skill an agent offers; `invocation` is what goes into the message, e.g. "/smart-commit". */
 @Serializable data class SkillSummary(val name: String, val invocation: String, val description: String = "", val kind: String = "skill", val scope: String = "user")
 @Serializable data class SkillsResponse(val skills: List<SkillSummary> = emptyList())
+
+// Live conversation: mirrors of the `Live*` types in shared/mobile.ts.
+/** GET /voice/live/config. `reason` (only when not available): "no_key" | "disabled" | "budget". */
+@Serializable data class LiveVoiceConfig(val available: Boolean, val reason: String? = null, val provider: String = "", val model: String = "", val voice: String = "",
+  val brainModel: String = "", val transport: String = "webrtc", val dataChannelLabel: String = "oai-events", val maxSessionSec: Int = 0, val silenceCloseSec: Int = 0)
+/** `language`: "pl" | "en" | "auto". */
+@Serializable data class LiveSessionCreateRequest(val sdp: String, val clientId: String, val source: String, val peerId: String? = null, val language: String? = null)
+@Serializable data class LiveSessionCreateResponse(val id: String, val sdp: String, val provider: String = "", val dataChannelLabel: String = "oai-events")
+@Serializable data class LiveCloseResponse(val ok: Boolean = true, @Serializable(with = WholeNumber::class) val usageSec: Long? = null, val costUsd: Double? = null)
+@Serializable data class LiveTextRequest(val text: String, val clientId: String)
+/** GET /voice/live/sessions/{id}. `state`: "connecting" | "ready" | "working" | "closing" | "closed" | "error". */
+@Serializable data class LiveSessionStatus(val id: String, val state: String, val startedAt: String = "",
+  @Serializable(with = WholeNumber::class) val usageSec: Long? = null, val brainBusy: Boolean = false, val tasks: List<LiveTaskRef> = emptyList())
+@Serializable data class LiveTaskRef(val conversationId: String, val title: String = "")
+
+/** A JSON number the Mac may send with a fraction (it is a TypeScript `number`), read as a rounded Long. */
+internal object WholeNumber : KSerializer<Long> {
+  override val descriptor = PrimitiveSerialDescriptor("com.peersflow.mobile.wire.WholeNumber", PrimitiveKind.DOUBLE)
+  override fun serialize(encoder: Encoder, value: Long) = encoder.encodeLong(value)
+  override fun deserialize(decoder: Decoder): Long = decoder.decodeDouble().roundToLong()
+}

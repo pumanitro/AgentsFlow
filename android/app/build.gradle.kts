@@ -12,9 +12,11 @@ android {
         applicationId = "com.peersflow.mobile"
         minSdk = 31
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 9
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // The phone (arm64) and the emulator (x86_64). WebRTC and sherpa-onnx ship large native code for each ABI.
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
     buildTypes {
@@ -63,6 +65,8 @@ dependencies {
     implementation(project(":ui-main"))
     implementation(project(":ui-aux"))
     implementation(project(":services"))
+    implementation(project(":live"))
+    implementation(project(":wake"))
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

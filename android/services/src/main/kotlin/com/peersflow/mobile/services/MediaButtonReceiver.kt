@@ -16,7 +16,7 @@ class MediaButtonReceiver : BroadcastReceiver() {
         val longPress = (ev.flags and KeyEvent.FLAG_LONG_PRESS) != 0
         if (!isLongPressRelease(ev.keyCode, ev.action, ev.repeatCount, longPress, ev.eventTime - ev.downTime)) return
         try {
-            context.startActivity(HiLisaActivity.intent(context, "headset").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(VoiceEntry.intent(context, "headset").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: RuntimeException) { // background activity start may be refused
             Log.w("PeersFlowAssist", "headset start refused", e)
         }

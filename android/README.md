@@ -6,11 +6,17 @@ Companion app for the Peers Flow desktop app. Kotlin, Jetpack Compose, minSdk 31
 
 ```sh
 cd /Users/iij/Desktop/AgentsFlow/android
+third_party/fetch-sherpa.sh # once per checkout: wake-word library (42 MB) into third_party/m2, sha256 checked
+wake/tools/fetch-model.sh   # once per checkout: wake-word model files into wake/src/main/assets/kws (git-ignored)
 ./gw assembleDebug          # APK: app/build/outputs/apk/debug/app-debug.apk
-./gw testDebugUnitTest      # JVM unit tests in every module
+PEERSFLOW_SKIP_REAL=1 ./gw testDebugUnitTest      # JVM unit tests in every module
 ```
 
+Without `PEERSFLOW_SKIP_REAL=1` one `:voice` test calls the real OpenAI API.
+
 JDK 17 is required. `gradle.properties` pins `org.gradle.java.home` to the Homebrew openjdk@17, and `gw` exports the same `JAVA_HOME`, so the system default JDK does not matter. Gradle wrapper is 8.11.1, AGP 8.9.1, Kotlin 2.0.21. Versions live in `gradle/libs.versions.toml`.
+
+Two libraries carry native code, packaged for `arm64-v8a` (phone) and `x86_64` (emulator) only: `io.getstream:stream-webrtc-android` (Maven Central) and `sherpa-onnx`, which is published only as a GitHub release file. `third_party/m2` is git-ignored, so a fresh checkout fails to resolve `com.k2fsa.sherpa:sherpa-onnx` until the fetch script has run. To upgrade it, change the version and sha256 in the script together with `sherpaOnnx` in the version catalog.
 
 ## The `gw` rule
 
@@ -36,7 +42,11 @@ Module owners never edit Gradle files: every module's `build.gradle.kts` already
 | `voice` | `com.peersflow.mobile.voice` | wire | audio capture, VAD, speech-to-text, text-to-speech, voice engine |
 | `ui-main` | `com.peersflow.mobile.ui.main` | wire, voice | Home, Chat and their view models |
 | `ui-aux` | `com.peersflow.mobile.ui.aux` | wire | Pairing, Settings, Outcomes and their view models |
-| `services` | `com.peersflow.mobile.services` | wire, voice | connection service, notifications, tile, assistant, Hi LISA |
+| `services` | `com.peersflow.mobile.services` | wire, voice | connection service, notifications, tile, assistant, Hi LISA, `VoiceEntry` (which voice screen opens) |
+| `live` | `com.peersflow.mobile.live` | wire | two-way conversation: controller, Talk screen, microphone service. Its WebRTC link is `voice`'s `voice.live` package |
+| `wake` | `com.peersflow.mobile.wake` | wire, sherpa-onnx | "Hi Lisa" wake word: detector, listening service, Quick Settings tile |
+
+`live`, `wake` and `services` do not depend on each other. They meet through `VoiceHooks` in `wire`, which `AppGraph.init` fills; `WakeHost` hands `wake` the prefs and the detector.
 
 Status colours are `com.peersflow.mobile.wire.Palette` ARGB longs; UI modules write `Color(Palette.OK)`. `PeersFlowTheme` lives in `:app`.
 

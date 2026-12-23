@@ -20,6 +20,9 @@ appcompat = "1.7.0"
 junit = "4.13.2"
 turbine = "1.2.0"
 androidxJunit = "1.2.1"
+androidxTestRunner = "1.6.2"
+streamWebrtc = "1.3.10"
+sherpaOnnx = "2.0.4"        # local repo, see third_party/fetch-sherpa.sh
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -55,6 +58,9 @@ appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "a
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 turbine = { group = "app.cash.turbine", name = "turbine", version.ref = "turbine" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
+stream-webrtc-android = { group = "io.getstream", name = "stream-webrtc-android", version.ref = "streamWebrtc" }
+sherpa-onnx = { group = "com.k2fsa.sherpa", name = "sherpa-onnx", version.ref = "sherpaOnnx" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

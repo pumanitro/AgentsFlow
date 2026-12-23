@@ -10,9 +10,10 @@ sealed interface ApiResult<out T> {
 }
 enum class ConnectionState { UNPAIRED, ONLINE, APP_DOWN, MAC_OFF, PAUSED, UNAUTHORIZED }
 data class Session(val baseUrl: String, val token: String, val deviceId: String, val scopes: List<String>, val serverName: String, val sttKey: String?, val pairedAt: Long)
-data class VoicePrefs(val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false, val speakAlways: Boolean = false,
+data class VoicePrefs(val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false, val speakAlways: Boolean = true,
   val quietFrom: Int? = null, val quietTo: Int? = null, val ttsVoice: String = "marin", val liveStt: Boolean = true,
-  val chatModel: String = "")     // model alias last picked for a new chat on this phone; "" = Default
+  val chatModel: String = "",     // model alias last picked for a new chat on this phone; "" = Default
+  val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = false)
 
 interface ApiClient {
   /** Speech key from the Mac (null when none is set there). */
@@ -42,6 +43,14 @@ interface ApiClient {
   suspend fun vocabulary(): ApiResult<VocabularyResponse>
   suspend fun notifications(): ApiResult<List<MobileNotification>>
   suspend fun dismissNotification(id: String): ApiResult<Unit>
+  /** Whether the Mac can run a live two-way conversation (GET /voice/live/config). */
+  suspend fun liveConfig(): ApiResult<LiveVoiceConfig> = ApiResult.Err("unsupported", "live conversation not available")
+  /** Swaps the phone's WebRTC offer for the answer (POST /voice/live/sessions). Failure messages start with a `live:*` code. */
+  suspend fun liveCreate(req: LiveSessionCreateRequest): ApiResult<LiveSessionCreateResponse> = ApiResult.Err("unsupported", "live conversation not available")
+  suspend fun liveClose(id: String, reason: String): ApiResult<LiveCloseResponse> = ApiResult.Err("unsupported", "live conversation not available")
+  suspend fun liveText(id: String, req: LiveTextRequest): ApiResult<Unit> = ApiResult.Err("unsupported", "live conversation not available")
+  /** Whether the Mac still runs this conversation (GET /voice/live/sessions/{id}). 404 `not_found` = it ended there, or the Mac app was restarted. */
+  suspend fun liveStatus(id: String): ApiResult<LiveSessionStatus> = ApiResult.Err("unsupported", "live conversation not available")
   suspend fun probe(): ConnectionState                 // TCP connect to host:port, then GET /ping → ONLINE | APP_DOWN | MAC_OFF | PAUSED | UNAUTHORIZED; no session ⇒ UNPAIRED
 }
 interface SessionStore {
@@ -143,4 +152,58 @@ interface VoiceEngine {
   fun listen(config: SttConfig, source: AudioSource, onPartial: (String) -> Unit): ListenHandle   // live → file fallback (1.5 s connect timeout / mid-utterance drop) → on-device when offline
   suspend fun speak(text: String, cacheKey: String?): TtsHandle                                   // openai → on-device
   val vocabulary: StateFlow<List<String>>
+}
+
+// live conversation
+enum class LivePhase { IDLE, CONNECTING, LISTENING, USER_SPEAKING, ASSISTANT_SPEAKING, WORKING, ENDED, ERROR }
+enum class AudioRoute { SPEAKER, EARPIECE, WIRED, BLUETOOTH }
+data class LiveError(val code: String, val message: String, val canFallback: Boolean)   // no_key | no_credits | budget | mac_offline | mic_denied | provider | timeout | internal
+data class AudioLevels(val mic: Float = 0f, val speaker: Float = 0f)                    // 0f..1f
+data class LiveUiState(val phase: LivePhase = LivePhase.IDLE, val muted: Boolean = false, val userCaption: String = "", val assistantCaption: String = "",
+  val workingDetail: String? = null, val workingSinceMs: Long? = null, val micLevel: Float = 0f, val error: LiveError? = null,
+  val sessionId: String? = null, val startedAtMs: Long? = null, val route: AudioRoute = AudioRoute.SPEAKER)
+sealed interface TransportState {
+  data object New : TransportState
+  data object Connecting : TransportState
+  data object Connected : TransportState
+  data class Failed(val reason: String) : TransportState
+  data object Closed : TransportState
+}
+interface LiveVoiceTransport {                       // one per conversation
+  val state: StateFlow<TransportState>
+  val levels: StateFlow<AudioLevels>
+  val route: StateFlow<AudioRoute>
+  suspend fun createOffer(): String                  // audio track + data channel, ICE gathering complete (cap 3 s)
+  suspend fun acceptAnswer(sdp: String)
+  fun setMuted(muted: Boolean)
+  fun close()
+}
+fun interface LiveVoiceTransportFactory { fun create(dataChannelLabel: String): LiveVoiceTransport }
+interface LiveVoiceController {                      // process-wide
+  val ui: StateFlow<LiveUiState>
+  val active: StateFlow<Boolean>
+  fun start(source: String)
+  fun setMuted(muted: Boolean)
+  fun end(reason: String = "user")
+  fun sendTyped(text: String)
+}
+
+// wake word
+data class WakeHit(val keyword: String, val atMs: Long)
+enum class WakeStatus { OFF, LISTENING, WAITING_FOR_POWER, NEEDS_MIC, NEEDS_ASSISTANT, PAUSED }
+interface WakeWordDetector {
+  val detections: SharedFlow<WakeHit>
+  val running: StateFlow<Boolean>
+  fun start()
+  fun stop()
+}
+
+/** Cross-module launch hooks, set once in AppGraph.init. */
+object VoiceHooks {
+  @Volatile var live: LiveVoiceController? = null
+  @Volatile var liveIntent: ((ctx: android.content.Context, source: String) -> android.content.Intent)? = null
+  @Volatile var classicIntent: ((ctx: android.content.Context, source: String, notice: String?) -> android.content.Intent)? = null
+  @Volatile var showAssistant: ((source: String) -> Boolean)? = null     // false when the app is not the active assistant
+  @Volatile var syncWake: ((ctx: android.content.Context) -> Unit)? = null
+  @Volatile var wakeStatus: ((ctx: android.content.Context) -> WakeStatus)? = null
 }

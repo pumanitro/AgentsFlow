@@ -41,6 +41,8 @@ export interface GatewayDeps {
   codexSnapshot?: (id: string) => Promise<CodexSnapshot>;
   listSkills?: (dir: TrackedDirectory) => Promise<SlashCommand[]>;   // optional like codexSnapshot: tests / older wiring omit it ⇒ no skills
   bus: EventEmitter;                // emits 'conversations.changed' | 'notifications.changed' (see bus.ts)
+  /** The live voice conversation's Claude process; absent ⇒ live voice answers available:false, reason:'disabled'. */
+  voice?: { claudeBin: string; brainEnv: () => NodeJS.ProcessEnv };
   exec: ExecFn;                     // child_process wrapper (claude --version, tailscale …)
   log: LogFn;
   now?: () => number;

@@ -7,7 +7,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
-/** Quick Settings tile "Hi LISA": opens the voice overlay. */
+/** Quick Settings tile "Hi LISA": opens the voice screen [VoiceEntry] picks. */
 class PeersFlowTileService : TileService() {
 
     override fun onStartListening() {
@@ -23,7 +23,7 @@ class PeersFlowTileService : TileService() {
     override fun onClick() {
         super.onClick()
         unlockAndRun {
-            val intent = HiLisaActivity.intent(this, "tile").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val intent = VoiceEntry.intent(this, "tile").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startActivityAndCollapse(
                     PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),

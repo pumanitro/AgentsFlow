@@ -39,6 +39,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.core.ktx)
+    implementation(libs.stream.webrtc.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

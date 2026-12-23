@@ -2,6 +2,7 @@ package com.peersflow.mobile.services
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.peersflow.mobile.voice.Vad
 import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationRepository
@@ -20,14 +21,18 @@ import com.peersflow.mobile.wire.VoiceEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
+import kotlin.math.max
 
 /** Where the dictated text goes. */
 sealed interface Target {
@@ -41,8 +46,14 @@ sealed interface Phase {
     object Sending : Phase
     data class Done(val result: SendResult, val message: String) : Phase
     data class Typing(val text: String) : Phase
+
+    /** Nothing records any more; [msg] says why and the card offers to talk again. */
+    data class Stopped(val msg: String) : Phase
     data class Error(val msg: String) : Phase
 }
+
+/** What the microphone does during [Phase.Listening]; only [OPEN] may be shown as listening. */
+enum class Mic { OPENING, OPEN, CLOSED }
 
 data class HiLisaUiState(
     val phase: Phase = Phase.Listening(""),
@@ -51,9 +62,12 @@ data class HiLisaUiState(
     val canContinue: Boolean = false,
     val connection: ConnectionState = ConnectionState.UNPAIRED,
     val source: String = "assist",
-    /** Hint shown above the typed-input field (mic denied, nothing heard, …). */
+    /** One line above the current card (mic denied, nothing heard, why this screen opened, cloud speech off, …). */
     val notice: String? = null,
-    /** Set after a successful send; the overlay closes itself. */
+    /** The microphone opened again after a spoken send: the next words go to the same chat, silence closes the overlay. */
+    val followUp: Boolean = false,
+    val mic: Mic = Mic.OPENING,
+    /** The overlay closes itself: a typed send went out, or nothing more was said. */
     val closeRequested: Boolean = false,
     /** Every agent the new chat can go to (agent picker). */
     val peers: List<PeerSummary> = emptyList(),
@@ -64,7 +78,9 @@ data class HiLisaUiState(
 )
 
 /**
- * Hi LISA: listen → confirm with a 3-second countdown → send to the voice peer (new chat) or the last live voice chat.
+ * Hi LISA: listen → confirm with a 2-second countdown → send to the voice peer (new chat) or the last live voice chat.
+ * After a spoken send it listens again for the same chat and closes after [SILENCE_CLOSE_MS] without speech.
+ * A typed send closes the overlay.
  * [clock] and the Main dispatcher (viewModelScope) are swappable in tests.
  */
 class HiLisaViewModel(
@@ -74,6 +90,8 @@ class HiLisaViewModel(
     private val status: ServerStatusRepository,
     private val source: AudioSource,
     private val clock: () -> Long = System::currentTimeMillis,
+    /** Whether the microphone is really recording for this overlay ([MicProbe]). */
+    private val micOpen: () -> Boolean = { true },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(HiLisaUiState(connection = status.state.value, model = session.prefs.value.chatModel))
@@ -85,32 +103,65 @@ class HiLisaViewModel(
     private var newChatTarget: Target.NewChat? = null
     private var continueTarget: Target.Continue? = null
     private var finishing = false
+    private var watchJob: Job? = null
+
+    /** The chat this overlay session talks to since its first spoken send. */
+    private var followed: Target.Continue? = null
+    private var summaries: List<ConversationSummary> = emptyList()
+    private var emptyTurns = 0
+
+    /** Silence since the last voice, carried over when the microphone has to be opened again. */
+    private var quietMs = 0L
+    private var visible = true
+
+    /** Counts [start] calls, so a send that finishes after a new start does not touch the new session. */
+    private var showing = 0
+
+    /** Set from the capture thread while someone speaks; read and cleared by [watchMic]. */
+    @Volatile private var heardVoice = false
 
     init {
         viewModelScope.launch { status.state.collect { s -> _state.update { it.copy(connection = s) } } }
         viewModelScope.launch { repo.peers().collect { list -> _state.update { it.copy(peers = list) } } }
         viewModelScope.launch {
             repo.summaries().collect { list ->
-                val live = latestLiveVoiceChat(list)
-                continueTarget = live?.let { Target.Continue(it.id, it.title) }
-                _state.update { st ->
-                    // If the continued chat ended, fall back to a new chat.
-                    val tgt = if (st.target is Target.Continue && live == null) newChatTarget ?: st.target else st.target
-                    st.copy(canContinue = live != null, target = tgt)
-                }
+                summaries = list
+                refreshContinue()
             }
+        }
+    }
+
+    /** What "continue" means now: the chat this session already talks to, else the last live voice chat. */
+    private fun refreshContinue() {
+        followed = followed?.let { f -> summaries.firstOrNull { it.id == f.conversationId }?.let { Target.Continue(it.id, it.title) } ?: f }
+        val cont = followed ?: latestLiveVoiceChat(summaries)?.let { Target.Continue(it.id, it.title) }
+        continueTarget = cont
+        _state.update { st ->
+            val cur = st.target
+            val tgt = when {
+                cur !is Target.Continue -> cur
+                cont == null -> newChatTarget ?: cur   // the continued chat ended: fall back to a new chat
+                cont.conversationId == cur.conversationId -> cont
+                else -> cur
+            }
+            st.copy(canContinue = cont != null, target = tgt)
         }
     }
 
     /**
      * Begin a show. [typed] skips the microphone (E2E harness, no mic on the emulator);
      * [micAllowed] false (RECORD_AUDIO denied) opens the typed-input mode.
+     * [notice] is one line saying why this screen opened (for example, live conversation is not available).
      */
-    fun start(sourceLabel: String = _state.value.source, typed: String? = null, micAllowed: Boolean = true) {
+    fun start(sourceLabel: String = _state.value.source, typed: String? = null, micAllowed: Boolean = true, notice: String? = null) {
+        showing++
+        visible = true
+        followed = null
+        emptyTurns = 0
         stopListening()
         countdownJob?.cancel()
-        finishing = false
-        _state.update { it.copy(source = sourceLabel, closeRequested = false, notice = null, phase = Phase.Listening("")) }
+        _state.update { it.copy(source = sourceLabel, closeRequested = false, followUp = false, mic = Mic.OPENING, notice = notice, phase = Phase.Listening("")) }
+        refreshContinue()
         viewModelScope.launch {
             val models = try { repo.models() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
             if (models.isNotEmpty()) _state.update { it.copy(models = models) }
@@ -132,7 +183,7 @@ class HiLisaViewModel(
                     _state.update { it.copy(notice = "Microphone is off — type instead") }
                     setPhase(Phase.Typing(""))
                 }
-                else -> listen()
+                else -> freshTurn()
             }
         }
     }
@@ -149,55 +200,149 @@ class HiLisaViewModel(
     }
 
     private suspend fun listen() {
+        VoiceTurn.micOpen.value = true
         val h = try {
-            voice.listen(SttConfig(keywords = voice.vocabulary.value), source) { partial ->
+            voice.listen(SttConfig(keywords = voice.vocabulary.value), SpeechWatch(source) { heardVoice = true }) { partial ->
+                heardVoice = true
                 _state.update { st -> if (st.phase is Phase.Listening) st.copy(phase = Phase.Listening(partial)) else st }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            VoiceTurn.micOpen.value = false
             _state.update { it.copy(notice = "Voice is unavailable — type instead") }
             setPhase(Phase.Typing(""))
             return
         }
         handle = h
-        if (h.endOfSpeech.firstOrNull() != null) finish()
+        if (h.endOfSpeech.firstOrNull() != null) finish(End.PAUSE)
     }
 
-    /** End of speech (VAD) or a tap on the mic: transcribe, then confirm. */
-    fun finish() {
-        val h = handle ?: return
-        if (finishing || _state.value.phase !is Phase.Listening) return
+    /** Opens the microphone. Used for the first turn, after a spoken send, and again when recognition ended without words. */
+    private fun openMic() {
+        stopListening()
+        _state.update { it.copy(mic = Mic.OPENING, phase = Phase.Listening("")) }
+        listenJob = viewModelScope.launch { listen() }
+        watchJob = viewModelScope.launch { watchMic() }
+    }
+
+    /** Keeps the card honest: notices when recording ended by itself, and applies the silence rule after a spoken send. */
+    private suspend fun watchMic() {
+        var closedMs = 0L
+        while (true) {
+            delay(TICK_MS)
+            val phase = _state.value.phase as? Phase.Listening ?: return
+            val voiceNow = heardVoice
+            heardVoice = false
+            quietMs = if (voiceNow) 0 else quietMs + TICK_MS
+            closedMs = if (voiceNow || micOpen()) 0 else closedMs + TICK_MS
+            if (closedMs == 0L) _state.update { it.copy(mic = Mic.OPEN) }
+
+            val patience = if (_state.value.mic == Mic.OPEN) MIC_GONE_MS else MIC_START_MS
+            if (closedMs >= patience) {
+                finish(End.MIC_CLOSED)
+                return
+            }
+            if (!_state.value.followUp) continue
+            // The phone's own recogniser may keep recording after the last word, so a pause after words ends the turn here.
+            if (phase.partial.isNotBlank() && quietMs >= SPEECH_PAUSE_MS) {
+                finish(End.PAUSE)
+                return
+            }
+            if (quietMs >= SILENCE_CLOSE_MS) {
+                cancelAndClose()
+                return
+            }
+        }
+    }
+
+    /** Why a listening turn ends. */
+    private enum class End { TAP, PAUSE, MIC_CLOSED }
+
+    /** Transcribe what was heard, then confirm. */
+    private fun finish(end: End) {
+        val phase = _state.value.phase as? Phase.Listening ?: return
+        if (finishing) return
+        val h = handle ?: run {
+            if (end == End.MIC_CLOSED) {   // the recogniser never even started
+                stopListening()
+                nothingHeard(end, RECOGNITION_FAILED)
+            }
+            return
+        }
         finishing = true
-        val heard = (_state.value.phase as? Phase.Listening)?.partial.orEmpty()
+        watchJob?.cancel()
+        _state.update { it.copy(mic = Mic.CLOSED) }
+        val heard = phase.partial
         viewModelScope.launch {
             var reason: String? = null
+            var provider: String? = null
+            var current = false
             val text = try {
-                h.finish().text.trim()
+                h.finish().also { provider = it.provider }.text.trim()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 reason = e.message?.take(120)   // shown, so a failure says why instead of a generic line
                 null
             } finally {
-                handle = null
+                current = handle === h
+                if (current) {
+                    handle = null
+                    VoiceTurn.micOpen.value = false
+                }
             }
+            // Cancelled, hidden or restarted while transcribing: that already decided what is on screen.
+            if (!current) return@launch
             finishing = false
             when {
+                text == null && end == End.MIC_CLOSED && heard.isBlank() -> nothingHeard(end, RECOGNITION_FAILED)
                 text == null -> {
                     _state.update { it.copy(notice = "Could not transcribe" + (reason?.let { r -> " ($r)" } ?: "") + " — edit or type") }
                     setPhase(Phase.Typing(heard))
                 }
+                text.isEmpty() && (end == End.MIC_CLOSED || (end == End.PAUSE && _state.value.followUp)) -> nothingHeard(end, NOTHING_HEARD)
                 text.isEmpty() -> {
                     _state.update { it.copy(notice = "Didn't catch that — type instead") }
                     setPhase(Phase.Typing(""))
                 }
-                else -> confirm(text)
+                else -> {
+                    emptyTurns = 0
+                    if (provider == ON_DEVICE && status.state.value == ConnectionState.ONLINE) {
+                        _state.update { it.copy(notice = CLOUD_SPEECH_OFF) }
+                    }
+                    confirm(text)
+                }
             }
         }
     }
 
-    fun tapToStop() = finish()
+    /**
+     * A turn ended without words. Listen again while the silence is short and it has not happened too often; after that
+     * a follow-up closes, and the rest says that it stopped. [why] is that line.
+     */
+    private fun nothingHeard(end: End, why: String) {
+        val silent = quietMs >= SILENCE_CLOSE_MS
+        val followUp = _state.value.followUp
+        when {
+            !silent && visible && ++emptyTurns < MAX_EMPTY_TURNS -> openMic()
+            followUp && (silent || end == End.PAUSE) -> cancelAndClose()
+            else -> setPhase(Phase.Stopped(why))
+        }
+    }
+
+    /** From the "stopped listening" card: a fresh turn, same chat and same agent. */
+    fun talkAgain() {
+        if (_state.value.phase is Phase.Stopped) freshTurn()
+    }
+
+    private fun freshTurn() {
+        emptyTurns = 0
+        quietMs = 0
+        openMic()
+    }
+
+    fun tapToStop() = finish(End.TAP)
 
     private fun confirm(text: String) {
         val target = _state.value.target ?: return
@@ -278,11 +423,13 @@ class HiLisaViewModel(
         if (next != null) setTarget(next)
     }
 
-    /** Send now (from Confirm or Typing). */
+    /** Send now. From Confirm it is a spoken send (then listen again); from Typing it is a typed one (then close). */
     fun send(text: String = currentText()) {
         val body = text.trim()
         if (body.isEmpty()) return
         val target = _state.value.target ?: return
+        val spoken = _state.value.phase is Phase.Confirm
+        val mine = showing
         countdownJob?.cancel()
         countdownJob = null
         stopListening()
@@ -302,20 +449,38 @@ class HiLisaViewModel(
             } catch (e: Exception) {
                 SendResult.Failed(e.message ?: "Could not send")
             }
+            if (mine != showing) return@launch
             setPhase(Phase.Done(result, doneMessage(result, target)))
-            if (result !is SendResult.Failed) {
-                delay(AUTO_CLOSE_MS)
-                _state.update { it.copy(closeRequested = true) }
+            if (result is SendResult.Failed) return@launch
+            val chat = if (spoken) chatOf(result, target, body) else null
+            if (chat != null) {
+                followed = chat
+                setTarget(chat)
+                refreshContinue()
             }
+            delay(AUTO_CLOSE_MS)
+            if (chat != null) withTimeoutOrNull(SPEAKING_WAIT_MS) { VoiceTurn.speaking.first { !it } }
+            if (mine != showing) return@launch
+            if (chat != null && visible) {
+                _state.update { it.copy(followUp = true) }
+                freshTurn()
+            } else _state.update { it.copy(closeRequested = true) }
         }
     }
 
     /** After a failed send: back to the text. */
     fun retry() = setPhase(Phase.Typing(lastSentText))
 
+    fun onShown() {
+        visible = true
+    }
+
     /** The activity went to the background: release the microphone. */
     fun onHidden() {
-        if (_state.value.phase is Phase.Listening) cancel()
+        visible = false
+        val st = _state.value
+        val phase = st.phase as? Phase.Listening ?: return
+        if (st.followUp && phase.partial.isBlank()) cancelAndClose() else cancel()
     }
 
     override fun onCleared() {
@@ -334,19 +499,42 @@ class HiLisaViewModel(
         else -> lastSentText
     }
 
+    /** The chat a delivered message went to; null when it is only saved for later or its chat is unknown. */
+    private fun chatOf(result: SendResult, target: Target, body: String): Target.Continue? = when {
+        result is SendResult.Queued -> null
+        target is Target.Continue -> target
+        else -> (result as? SendResult.Sent)?.conversationId?.let { Target.Continue(it, body.take(TITLE_CHARS)) }
+    }
+
     private fun stopListening() {
         listenJob?.cancel()
         listenJob = null
+        watchJob?.cancel()
+        watchJob = null
+        heardVoice = false
         handle?.cancel()
         handle = null
         finishing = false
+        VoiceTurn.micOpen.value = false
     }
 
     private fun setPhase(p: Phase) = _state.update { it.copy(phase = p) }
 
     companion object {
-        const val COUNTDOWN = 3
+        const val COUNTDOWN = 2
         const val AUTO_CLOSE_MS = 1_500L
+        const val SILENCE_CLOSE_MS = 8_000L
+        const val CLOUD_SPEECH_OFF = "Cloud speech is off. The phone's own recognition was used."
+        private const val SPEECH_PAUSE_MS = 2_500L
+        private const val SPEAKING_WAIT_MS = 60_000L
+        const val NOTHING_HEARD = "I heard nothing, so I stopped listening."
+        const val RECOGNITION_FAILED = "The phone's speech recognition stopped, so I can't hear you."
+        private const val TICK_MS = 250L
+        private const val MIC_GONE_MS = 500L       // recording ended: longer than a hiccup, shorter than anyone keeps talking
+        private const val MIC_START_MS = 5_000L    // time for the recogniser to open the microphone at all
+        private const val MAX_EMPTY_TURNS = 3
+        private const val TITLE_CHARS = 48
+        private const val ON_DEVICE = "on-device"
         private val LIVE_STATES = setOf("working", "blocked", "starting")
 
         fun latestLiveVoiceChat(list: List<ConversationSummary>): ConversationSummary? =
@@ -361,5 +549,26 @@ class HiLisaViewModel(
             SendResult.Duplicate -> "Already sent"
             is SendResult.Failed -> "Not sent: ${result.message}"
         }
+    }
+}
+
+/** Passes frames through and calls [onVoice] while someone speaks (same loudness rule as [Vad], short clicks ignored). */
+private class SpeechWatch(private val inner: AudioSource, private val onVoice: () -> Unit) : AudioSource {
+    override val sampleRate: Int get() = inner.sampleRate
+
+    override fun frames(): Flow<ShortArray> {
+        val vad = Vad(sampleRate)
+        var loudRun = 0
+        return inner.frames().onEach { frame ->
+            vad.push(frame)
+            val floor = vad.noiseFloor
+            val loud = floor != null && frame.isNotEmpty() && Vad.rms(frame) > max(floor * 3, Vad.MIN_THRESHOLD)
+            loudRun = if (loud) loudRun + 1 else 0
+            if (loudRun >= VOICE_FRAMES) onVoice()
+        }
+    }
+
+    private companion object {
+        const val VOICE_FRAMES = 5   // 100 ms
     }
 }

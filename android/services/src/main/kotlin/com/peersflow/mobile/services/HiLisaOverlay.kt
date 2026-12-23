@@ -50,9 +50,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,7 +86,8 @@ fun HiLisaOverlay(vm: HiLisaViewModel, onClose: () -> Unit) {
             .fillMaxSize()
             .background(Bg.copy(alpha = 0.85f))
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                if (st.phase is Phase.Error || st.phase is Phase.Done) onClose()
+                val p = st.phase
+                if (p is Phase.Error || p is Phase.Done || p is Phase.Stopped || (st.followUp && p is Phase.Listening && p.partial.isEmpty())) onClose()
             },
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -104,11 +108,13 @@ fun HiLisaOverlay(vm: HiLisaViewModel, onClose: () -> Unit) {
                 Header(st.source, agentName)
                 if (st.target != null && st.phase !is Phase.Sending && st.phase !is Phase.Done && st.phase !is Phase.Error) {
                     PickerRow(st, vm)
+                    st.notice?.let { Text(it, color = Warn, fontSize = 14.sp, modifier = Modifier.testTag("hilisa_notice")) }
                 }
                 when (val p = st.phase) {
-                    is Phase.Listening -> ListeningBody(p.partial, onTap = vm::tapToStop)
+                    is Phase.Listening -> ListeningBody(p.partial, st.mic, st.followUp, onTap = vm::tapToStop)
                     is Phase.Confirm -> ConfirmBody(p, st.canContinue, vm)
-                    is Phase.Typing -> TypingBody(p.text, st.notice, agentName, vm)
+                    is Phase.Typing -> TypingBody(p.text, agentName, vm)
+                    is Phase.Stopped -> StoppedBody(p.msg, vm)
                     Phase.Sending -> SendingBody()
                     is Phase.Done -> DoneBody(p, vm, onClose)
                     is Phase.Error -> ErrorBody(p.msg, onClose)
@@ -191,6 +197,7 @@ private fun Chip(label: String, tag: String, onClick: () -> Unit) {
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .border(BorderStroke(1.5.dp, Outline), RoundedCornerShape(50))
                 .background(SurfaceVar, RoundedCornerShape(50))
@@ -204,6 +211,8 @@ private fun sourceLabel(source: String): String = when (source) {
     "side-button" -> "Side button"
     "headset" -> "Headset"
     "assist" -> "Assistant"
+    "wake" -> "Hi Lisa"
+    "home" -> "Home"
     else -> source
 }
 
@@ -219,29 +228,37 @@ private fun SpokenText(text: String, placeholder: String = "") {
 }
 
 @Composable
-private fun ListeningBody(partial: String, onTap: () -> Unit) {
+private fun ListeningBody(partial: String, mic: Mic, followUp: Boolean, onTap: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PulsingMic(onTap)
-        SpokenText(partial, "Listening…")
-        Text("tap to finish", color = Muted, fontSize = 14.sp)
+        PulsingMic(mic == Mic.OPEN, onTap)
+        SpokenText(
+            partial,
+            when (mic) {
+                Mic.OPENING -> "Opening the microphone…"
+                Mic.OPEN -> if (followUp) "Listening… anything else?" else "Listening…"
+                Mic.CLOSED -> "Reading what you said…"
+            },
+        )
+        Text(if (mic != Mic.OPEN) "" else if (followUp) "stay quiet and this closes" else "tap to finish", color = Muted, fontSize = 14.sp)
     }
 }
 
 @Composable
-private fun PulsingMic(onTap: () -> Unit) {
+private fun PulsingMic(open: Boolean, onTap: () -> Unit) {
+    val dot = if (open) Info else Outline
     val t = rememberInfiniteTransition(label = "mic")
     val pulse by t.animateFloat(0.85f, 1.15f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "pulse")
     Box(
         Modifier
             .size(96.dp)
-            .semantics { contentDescription = "Microphone — tap to finish" }
-            .clickable(onClick = onTap),
+            .semantics { contentDescription = if (open) "Microphone — tap to finish" else "Microphone is not open" }
+            .clickable(enabled = open, onClick = onTap),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(96.dp)) {
             val r = size.minDimension / 2
-            drawCircle(Info.copy(alpha = 0.25f), radius = r * pulse.coerceAtMost(1f))
-            drawCircle(Info, radius = r * 0.62f)
+            if (open) drawCircle(dot.copy(alpha = 0.25f), radius = r * pulse.coerceAtMost(1f))
+            drawCircle(dot, radius = r * 0.62f)
             // the microphone glyph
             val w = r * 0.30f
             val h = r * 0.55f
@@ -296,8 +313,7 @@ private fun ConfirmBody(p: Phase.Confirm, canContinue: Boolean, vm: HiLisaViewMo
 }
 
 @Composable
-private fun TypingBody(text: String, notice: String?, agentName: String?, vm: HiLisaViewModel) {
-    if (notice != null) Text(notice, color = Warn, fontSize = 14.sp)
+private fun TypingBody(text: String, agentName: String?, vm: HiLisaViewModel) {
     OutlinedTextField(
         value = text,
         onValueChange = vm::updateTyping,
@@ -331,6 +347,24 @@ private fun TypingBody(text: String, notice: String?, agentName: String?, vm: Hi
             colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Bg, disabledContainerColor = SurfaceVar, disabledContentColor = Muted),
             modifier = Modifier.weight(1.3f).testTag("hilisa_send"),
         ) { Text("Send", fontWeight = FontWeight.Bold) }
+    }
+}
+
+/** The microphone is off: says so, with talking again as the one obvious next step. */
+@Composable
+private fun StoppedBody(msg: String, vm: HiLisaViewModel) {
+    Text(msg, color = OnBg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag("hilisa_stopped").semantics { liveRegion = LiveRegionMode.Polite })
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+            onClick = { vm.startTyping("") },
+            border = BorderStroke(1.dp, Outline),
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("hilisa_type"),
+        ) { Text("Type", color = OnBg) }
+        Button(
+            onClick = vm::talkAgain,
+            colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Bg),
+            modifier = Modifier.weight(1.3f).heightIn(min = 48.dp).testTag("hilisa_talk_again"),
+        ) { Text("Talk again", fontWeight = FontWeight.Bold) }
     }
 }
 

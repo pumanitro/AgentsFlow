@@ -90,6 +90,31 @@ export type ApiErrorCode = 'bad_request' | 'unauthorized' | 'forbidden' | 'not_f
 export interface ApiError { error: string; code: ApiErrorCode }
 // HTTP: 400 bad_request · 401 unauthorized · 403 forbidden · 404 not_found · 409 conflict · 429 rate_limited · 503 paused|unavailable
 
+// ---- live voice conversation (/api/v1/voice/live/*) ----
+// The phone talks WebRTC audio to the voice vendor; the gateway owns the key, the session and the thinking.
+// Failures are 503 unavailable whose `error` starts with a machine code: live:no_key, live:no_credits, live:budget,
+// live:disabled, live:provider:<status>:<code>.
+export type LiveVoiceProvider = 'openai-gpt-live';
+export interface LiveVoiceConfig {
+  available: boolean; reason?: 'no_key' | 'disabled' | 'budget';
+  provider: LiveVoiceProvider; model: string; voice: string; brainModel: string;
+  transport: 'webrtc'; dataChannelLabel: string;            // 'oai-events'
+  maxSessionSec: number; silenceCloseSec: number;
+}
+export interface LiveSessionCreateRequest { sdp: string; clientId: string; source: string; peerId?: string; language?: 'pl' | 'en' | 'auto' }
+export interface LiveSessionCreateResponse { id: string; sdp: string; provider: LiveVoiceProvider; dataChannelLabel: string }
+export interface LiveCloseRequest { reason?: string }
+export interface LiveCloseResponse { ok: true; usageSec: number | null; costUsd: number | null }
+export interface LiveTextRequest { text: string; clientId: string }
+export type LiveVoiceState = 'connecting' | 'ready' | 'working' | 'closing' | 'closed' | 'error';
+export interface LiveSessionStatus { id: string; state: LiveVoiceState; startedAt: string; usageSec: number | null; brainBusy: boolean;
+  tasks: { conversationId: string; title: string }[] }
+export type LiveVoiceEvent =
+  | { kind: 'state'; state: LiveVoiceState; detail?: string }
+  | { kind: 'caption'; speaker: 'user' | 'assistant'; delta: string; startMs: number; endMs: number }
+  | { kind: 'brain'; phase: 'started' | 'progress' | 'answer' | 'task' | 'done' | 'failed'; delegationId: string; elapsedMs: number; text?: string; conversationId?: string }
+  | { kind: 'closed'; reason: string; usageSec: number | null; costUsd: number | null };
+
 // ---- /api/v1/events (WebSocket) ----
 export type ClientMessage =
   | { type: 'hello'; lastSeq: number; subscribe?: string[] }
@@ -107,6 +132,7 @@ export type ServerEvent =
   | { type: 'server.health'; health: ServerHealth }
   | { type: 'pong'; serverTime: string }
   | { type: 'pinned.updated' }                                               // refetch GET /pinned
+  | { type: 'voice.live'; sessionId: string; at: string; event: LiveVoiceEvent }   // only to the device that owns the session
   | { type: 'error'; message: string };
 // Order after a hello: welcome → feed items with seq > lastSeq (oldest first) → conversations.updated.
 

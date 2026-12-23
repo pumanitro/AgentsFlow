@@ -14,6 +14,7 @@ import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.FeedItem
 import com.peersflow.mobile.wire.FlushReport
 import com.peersflow.mobile.wire.ServerEvent
+import com.peersflow.mobile.wire.VoiceHooks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -49,6 +50,7 @@ class ConnectionService : LifecycleService() {
         private const val FLUSH_TICK_MS = 60_000L
         private const val REMINDER_TICK_MS = 60_000L
         private const val MAC_BACK_WAIT_MS = 30_000L
+        private const val MIC_WAIT_MS = 60_000L
         private const val STALE_BURST_SETTLE_MS = 2_000L
 
         @Volatile
@@ -203,29 +205,46 @@ class ConnectionService : LifecycleService() {
         when (item.kind) {
             "outcome" -> {
                 Notifier.outcome(this, item)
-                if (item.spoken.isNullOrBlank()) return
-                val prefs = d.session.prefs.value
-                if (!prefs.speakAlways || QuietHours.isQuiet(prefs, nowMinutes())) return
                 // Never read out anything old: a reconnect or app start replays past conclusions,
                 // and those stay silent (they are in the Outcomes list). Only a conclusion that
                 // arrives live, while connected, is spoken — and only when the user turned it on.
-                if (QuietHours.isStaleFeed(item.at, System.currentTimeMillis())) return
-                speakQueue.trySend(item)
+                if (QuietHours.speaksOutcome(item, d.session.prefs.value, nowMinutes(), System.currentTimeMillis(), liveActive())) {
+                    speakQueue.trySend(item)
+                }
             }
             else -> Unit
         }
     }
 
-    /** One utterance at a time. */
+    /** A live conversation is open: its own voice says what matters, ours stays silent. */
+    private fun liveActive(): Boolean = VoiceHooks.live?.active?.value == true
+
+    /** One utterance at a time; waits while Hi LISA records, never talks into a live conversation. */
     private fun speaker(d: ServicesDeps) = lifecycleScope.launch {
         for (item in speakQueue) {
             val text = item.spoken ?: continue
+            withTimeoutOrNull(MIC_WAIT_MS) { VoiceTurn.micOpen.first { !it } }
+            if (liveActive()) continue
+            VoiceTurn.speaking.value = true
             try {
-                d.voice.speak(text, "feed:${item.seq}").await()
+                val speech = d.voice.speak(text, "feed:${item.seq}")
+                val hush = VoiceHooks.live?.let { live ->
+                    launch {
+                        live.active.first { it }
+                        speech.stop()
+                    }
+                }
+                try {
+                    speech.await()
+                } finally {
+                    hush?.cancel()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "speak failed for feed ${item.seq}", e)
+            } finally {
+                VoiceTurn.speaking.value = false
             }
         }
     }

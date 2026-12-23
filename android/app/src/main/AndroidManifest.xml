@@ -3,7 +3,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Lets a live conversation keep mobile data ready, so it survives losing Wi-Fi. No prompt. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Live conversation: voice-call audio mode and loudspeaker/headset routing. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- POST_NOTIFICATIONS removed 2026-11-03: app is silent; without it Android also hides the foreground-service notice from the shade. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -66,6 +70,39 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- Live two-way conversation (:live). -->
+        <activity
+            android:name=".live.LiveTalkActivity"
+            android:exported="false"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Theme.PeersFlow.Translucent" />
+
+        <service
+            android:name=".live.LiveVoiceService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <!-- "Hi Lisa" wake word (:wake). -->
+        <service
+            android:name=".wake.WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
+            android:name=".wake.WakeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_notification"
+            android:label="Hi Lisa listening"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".services.ConnectionService"

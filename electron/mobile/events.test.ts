@@ -107,6 +107,21 @@ test('a first message that is not hello closes the socket with 4000', () => {
   t.hub.close();
 });
 
+test('sendToDevice reaches every ready socket of that device and no other', () => {
+  const t = setup();
+  const [a1, a2, b, silent] = [t.connect(), t.connect(), t.connect(device('dev2')), t.connect()];
+  for (const ws of [a1, a2, b]) { ws.msg({ type: 'hello', lastSeq: 5 }); ws.sent = []; }
+  const ev: ServerEvent = { type: 'voice.live', sessionId: 's1', at: '2026-12-22T00:00:00Z', event: { kind: 'state', state: 'ready' } };
+  t.hub.sendToDevice('dev1', ev);
+  t.hub.sendToDevice('nobody', ev);
+  assert.deepEqual([a1.sent, a2.sent, b.sent, silent.sent], [[ev], [ev], [], []]);
+  a1.close();
+  t.hub.sendToDevice('dev1', ev);
+  assert.equal(a1.sent.length, 1);
+  assert.equal(a2.sent.length, 2);
+  t.hub.close();
+});
+
 test('ping answers pong; bad JSON answers error', () => {
   const t = setup();
   const ws = t.connect();

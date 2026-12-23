@@ -2,6 +2,12 @@ package com.peersflow.mobile.net
 
 import com.peersflow.mobile.wire.ApiResult
 import com.peersflow.mobile.wire.ConnectionState
+import com.peersflow.mobile.wire.LiveCloseResponse
+import com.peersflow.mobile.wire.LiveSessionCreateRequest
+import com.peersflow.mobile.wire.LiveSessionCreateResponse
+import com.peersflow.mobile.wire.LiveSessionStatus
+import com.peersflow.mobile.wire.LiveTextRequest
+import com.peersflow.mobile.wire.LiveVoiceConfig
 import com.peersflow.mobile.wire.PairRequest
 import com.peersflow.mobile.wire.PairResponse
 import com.peersflow.mobile.wire.WireJson
@@ -210,5 +216,70 @@ class OkHttpApiClientTest {
 
         assertTrue(m is ApiResult.Err && !m.transport && m.status == 404)
         assertTrue(s is ApiResult.Err && !s.transport && s.status == 404)
+    }
+
+    @Test
+    fun liveCallsUseTheirPathsBodiesAndDecode() = runBlocking {
+        server.enqueue(json(200, """{"available":true,"provider":"openai-gpt-live","model":"m","voice":"v","brainModel":"sonnet","transport":"webrtc","dataChannelLabel":"oai-events","maxSessionSec":1800,"silenceCloseSec":120,"extra":1}"""))
+        server.enqueue(json(200, """{"id":"s 1","sdp":"answer","provider":"openai-gpt-live","dataChannelLabel":"oai-events"}"""))
+        server.enqueue(json(200, """{"ok":true}"""))
+        server.enqueue(json(200, """{"ok":true,"usageSec":61.7,"costUsd":0.05}"""))
+        server.enqueue(json(200, """{"ok":true,"usageSec":null,"costUsd":null}"""))
+
+        val config = LiveVoiceConfig(true, null, "openai-gpt-live", "m", "v", "sonnet", "webrtc", "oai-events", 1800, 120)
+        assertEquals(ApiResult.Ok(config), api.liveConfig())
+        assertEquals(
+            ApiResult.Ok(LiveSessionCreateResponse("s 1", "answer", "openai-gpt-live", "oai-events")),
+            api.liveCreate(LiveSessionCreateRequest(sdp = "v=0\r\n", clientId = "k1", source = "tile", language = "auto")),
+        )
+        assertEquals(ApiResult.Ok(Unit), api.liveText("s 1", LiveTextRequest("hej", "k2")))
+        assertEquals(ApiResult.Ok(LiveCloseResponse(true, 62, 0.05)), api.liveClose("s 1", "user"))
+        assertEquals(ApiResult.Ok(LiveCloseResponse(true, null, null)), api.liveClose("s 1", "user"))
+
+        val reqs = List(4) { server.takeRequest() }
+        assertEquals(
+            listOf(
+                "GET /api/v1/voice/live/config", "POST /api/v1/voice/live/sessions",
+                "POST /api/v1/voice/live/sessions/s%201/text", "POST /api/v1/voice/live/sessions/s%201/close",
+            ),
+            reqs.map { "${it.method} ${it.path}" },
+        )
+        assertTrue(reqs.all { it.getHeader("Authorization") == "Bearer ${TestData.TOKEN}" })
+        assertEquals("""{"sdp":"v=0\r\n","clientId":"k1","source":"tile","language":"auto"}""", reqs[1].body.readUtf8())
+        assertEquals("""{"text":"hej","clientId":"k2"}""", reqs[2].body.readUtf8())
+        assertEquals("""{"reason":"user"}""", reqs[3].body.readUtf8())
+    }
+
+    @Test
+    fun liveFailuresKeepTheMachineCodeInTheMessage() = runBlocking {
+        server.enqueue(json(200, """{"available":false,"reason":"no_key"}"""))
+        server.enqueue(json(503, """{"error":"live:no_credits the OpenAI account is out of credit","code":"unavailable"}"""))
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+
+        val config = (api.liveConfig() as ApiResult.Ok).value
+        assertEquals(false to "no_key", config.available to config.reason)
+        assertEquals(
+            ApiResult.Err("unavailable", "live:no_credits the OpenAI account is out of credit", 503),
+            api.liveCreate(LiveSessionCreateRequest("v=0", "k1", "home")),
+        )
+        assertEquals(ApiResult.Err("not_found", "not found", 404), api.liveClose("gone", "user"))
+    }
+
+    /** The phone hangs up on the gateway's own "gone" answers only, so they must stay apart from a dead tunnel's pages. */
+    @Test
+    fun liveStatusTellsTheMacsAnswerFromATunnelError() = runBlocking {
+        server.enqueue(json(200, """{"id":"live_1","state":"working","startedAt":"t","usageSec":12.4,"brainBusy":true,"tasks":[]}"""))
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+        server.enqueue(json(503, """{"error":"mobile access is paused","code":"paused"}"""))
+        server.enqueue(json(502, "<html>Bad gateway</html>"))
+
+        assertEquals(ApiResult.Ok(LiveSessionStatus("live_1", "working", "t", 12, true)), api.liveStatus("live_1"))
+        assertEquals(ApiResult.Err("not_found", "not found", 404), api.liveStatus("live_1"))
+        assertEquals("paused", (api.liveStatus("live_1") as ApiResult.Err).code)
+        assertEquals("http_502", (api.liveStatus("live_1") as ApiResult.Err).code)
+
+        val first = server.takeRequest()
+        assertEquals("GET /api/v1/voice/live/sessions/live_1", "${first.method} ${first.path}")
+        assertEquals("Bearer ${TestData.TOKEN}", first.getHeader("Authorization"))
     }
 }

@@ -65,7 +65,7 @@ class SessionStoreImpl(ctx: Context) : SessionStore {
     }
 
     private fun readPrefs(): VoicePrefs = sp.getString(K_PREFS, null)?.let { raw ->
-        runCatching { WireJson.decodeFromString(StoredPrefs.serializer(), raw).toPrefs() }.getOrNull()
+        runCatching { StoredPrefs.read(raw) { sp.edit().putString(K_PREFS, it).apply() } }.getOrNull()
     } ?: VoicePrefs()
 
     @Serializable
@@ -79,15 +79,33 @@ class SessionStoreImpl(ctx: Context) : SessionStore {
         }
     }
 
+    /** [v] is the version of this record; records written before it existed read as 1. */
     @Serializable
     internal data class StoredPrefs(
         val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false,
         val speakAlways: Boolean = true, val quietFrom: Int? = null, val quietTo: Int? = null,
         val ttsVoice: String = "marin", val liveStt: Boolean = true, val chatModel: String = "",
+        val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = false,
+        val v: Int = 1,
     ) {
-        fun toPrefs() = VoicePrefs(voicePeerId, stayConnected, biometric, speakAlways, quietFrom, quietTo, ttsVoice, liveStt, chatModel)
+        fun toPrefs() = VoicePrefs(voicePeerId, stayConnected, biometric, speakAlways, quietFrom, quietTo, ttsVoice, liveStt, chatModel, liveConversation, wakeWord, wakeOnBattery)
+
+        /** v2 (2026-12): answers are spoken by default, also on phones that saved "off" under the old default. Runs once. */
+        private fun upgraded(): StoredPrefs = if (v < VERSION) copy(speakAlways = true, v = VERSION) else this
+
         companion object {
-            fun of(p: VoicePrefs) = StoredPrefs(p.voicePeerId, p.stayConnected, p.biometric, p.speakAlways, p.quietFrom, p.quietTo, p.ttsVoice, p.liveStt, p.chatModel)
+            fun of(p: VoicePrefs) = StoredPrefs(p.voicePeerId, p.stayConnected, p.biometric, p.speakAlways, p.quietFrom, p.quietTo, p.ttsVoice, p.liveStt, p.chatModel,
+                p.liveConversation, p.wakeWord, p.wakeOnBattery, v = VERSION)
+
+            /** Decodes a saved record; an old one is upgraded and handed to [save], so the upgrade never repeats. */
+            fun read(raw: String, save: (String) -> Unit): VoicePrefs {
+                val stored = WireJson.decodeFromString(serializer(), raw)
+                val now = stored.upgraded()
+                if (now != stored) save(WireJson.encodeToString(serializer(), now))
+                return now.toPrefs()
+            }
+
+            private const val VERSION = 2
         }
     }
 

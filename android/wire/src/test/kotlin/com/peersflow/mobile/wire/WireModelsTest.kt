@@ -44,4 +44,11 @@ class WireModelsTest {
         assertEquals("Default", ModelCatalog.label(m, null))
         assertEquals("Default", ModelCatalog.label(emptyList(), ""))
     }
+
+    @Test
+    fun liveSessionStatusDecodes() {
+        val full = WireJson.decodeFromString(LiveSessionStatus.serializer(), """{"id":"live_1","state":"working","startedAt":"t","usageSec":61.7,"brainBusy":true,"tasks":[{"conversationId":"c1","title":"Trip"}],"extra":1}""")
+        assertEquals(LiveSessionStatus("live_1", "working", "t", 62, true, listOf(LiveTaskRef("c1", "Trip"))), full)
+        assertEquals(LiveSessionStatus("live_1", "ready"), WireJson.decodeFromString(LiveSessionStatus.serializer(), """{"id":"live_1","state":"ready","usageSec":null}"""))
+    }
 }

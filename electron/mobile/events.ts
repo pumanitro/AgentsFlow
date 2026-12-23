@@ -57,6 +57,8 @@ export interface EventHub {
   broadcastFeed(item: FeedItem): void;
   broadcastNotification(n: MobileNotification): void;
   broadcastHealth(): void;
+  /** To every ready socket of one device only; a no-op when it has none. */
+  sendToDevice(deviceId: string, ev: ServerEvent): void;
   close(): void;
   count(): number;
   connectedDeviceIds(): string[];
@@ -297,6 +299,7 @@ export function createEventHub(o: EventHubOptions): EventHub {
       try { h = ctx.health(); } catch { return; }
       broadcast({ type: 'server.health', health: h });
     },
+    sendToDevice(deviceId, ev) { for (const s of sockets) if (s.ready && s.device.id === deviceId) send(s, ev); },
     close() {
       if (closed) return;
       closed = true;

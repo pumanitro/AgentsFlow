@@ -9,7 +9,9 @@ import com.peersflow.mobile.wire.Session
 import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.TtsHandle
 import com.peersflow.mobile.wire.VoiceEngine
+import com.peersflow.mobile.wire.VoiceHooks
 import com.peersflow.mobile.wire.VoicePrefs
+import com.peersflow.mobile.wire.WakeStatus
 import com.peersflow.mobile.wire.fakes.FakeApiClient
 import com.peersflow.mobile.wire.fakes.FakeServerStatus
 import com.peersflow.mobile.wire.fakes.InMemoryConversationRepository
@@ -39,7 +41,11 @@ import java.time.ZoneOffset
 class AuxViewModelsTest {
 
     @Before fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
-    @After fun tearDown() = Dispatchers.resetMain()
+    @After fun tearDown() {
+        VoiceHooks.syncWake = null
+        VoiceHooks.wakeStatus = null
+        Dispatchers.resetMain()
+    }
 
     private fun pairing(api: FakeApiClient = FakeApiClient(), store: InMemorySessionStore = InMemorySessionStore()) =
         PairingViewModel(api, store, deviceNameDefault = "Test phone", now = { 42L })
@@ -116,6 +122,35 @@ class AuxViewModelsTest {
         assertNull(store.session.value)
         assertEquals(1, unpaired)
         job.cancel()
+    }
+
+    @Test fun settings_listeningSwitches_saveSyncAndRefreshTheStatus() = runTest {
+        val store = InMemorySessionStore(session())
+        val synced = mutableListOf<VoicePrefs>()
+        var status = WakeStatus.WAITING_FOR_POWER
+        VoiceHooks.syncWake = { synced += store.prefs.value }
+        VoiceHooks.wakeStatus = { status }
+        val ctx = android.content.ContextWrapper(null)
+        val vm = SettingsViewModel(store, InMemoryConversationRepository(), FakeServerStatus(), com.peersflow.mobile.wire.fakes.FakeVoiceEngine(), {})
+        assertEquals(WakeStatus.OFF, vm.state.value.wakeStatus)
+
+        vm.setLiveConversation(ctx, false)
+        vm.setWakeOnBattery(ctx, true)
+        assertEquals(WakeStatus.WAITING_FOR_POWER, vm.state.value.wakeStatus)
+        status = WakeStatus.OFF
+        vm.setWakeWord(ctx, false)
+
+        // The wake word service is asked after each change is saved, never before.
+        assertEquals(
+            listOf(
+                VoicePrefs(liveConversation = false),
+                VoicePrefs(liveConversation = false, wakeOnBattery = true),
+                VoicePrefs(liveConversation = false, wakeOnBattery = true, wakeWord = false),
+            ),
+            synced,
+        )
+        assertEquals(synced.last(), vm.state.value.prefs)
+        assertEquals(WakeStatus.OFF, vm.state.value.wakeStatus)
     }
 
     private class RecordingVoice : VoiceEngine {

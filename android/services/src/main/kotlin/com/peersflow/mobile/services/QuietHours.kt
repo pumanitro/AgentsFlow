@@ -1,5 +1,6 @@
 package com.peersflow.mobile.services
 
+import com.peersflow.mobile.wire.FeedItem
 import com.peersflow.mobile.wire.VoicePrefs
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -25,11 +26,18 @@ object QuietHours {
     fun nextOutageReminderDue(offlineSince: Long, now: Long, alreadySent: Boolean): Boolean =
         !alreadySent && now - offlineSince >= OUTAGE_REMINDER_MS
 
-    /** A feed item whose `at` is older than 10 minutes is a replay: notify, but do not read it aloud. Unparsable ⇒ fresh. */
+    /** A feed item whose `at` is older than 2 minutes is a replay: notify, but do not read it aloud. Unparsable ⇒ fresh. */
     fun isStaleFeed(atIso: String, now: Long): Boolean {
         val at = parseIso(atIso) ?: return false
         return now - at > STALE_FEED_MS
     }
+
+    /**
+     * True when a conclusion that just arrived is read aloud: it has something to say, "Speak conclusions" is on, it is
+     * not quiet hours, no live conversation is open ([liveActive]: that voice does the talking) and it is not a replay.
+     */
+    fun speaksOutcome(item: FeedItem, prefs: VoicePrefs, nowMinutes: Int, now: Long, liveActive: Boolean): Boolean =
+        !item.spoken.isNullOrBlank() && prefs.speakAlways && !isQuiet(prefs, nowMinutes) && !liveActive && !isStaleFeed(item.at, now)
 
     fun parseIso(iso: String): Long? =
         runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()

@@ -79,6 +79,7 @@ import * as guard from './guard/guard';
 import * as services from './services/services';
 import { servicesFiles } from './services/paths';
 import { agentEnvironment } from './cli-environment';
+import { withUtf8Locale } from './locale';
 import { SERVICES_IPC, type ServicesMode } from '../shared/services';
 import * as hookguards from './hookguards/install';
 import { HOOKGUARDS_IPC } from '../shared/hookguards';
@@ -846,6 +847,10 @@ function startMobile(): void {
       dismiss: (id) => { saveNotification(dismissNotification(requireNotification(id), new Date().toISOString())); },
     },
     codexSnapshot: (id) => codex.snapshot(id),
+    voice: {
+      claudeBin: process.env.CLAUDE_BIN || 'claude',
+      brainEnv: () => withUtf8Locale(agentEnvironment() as Record<string, string>),
+    },
     bus: mobileBus,
     exec: mobileExec,
     log: (msg, data) => console.log(`[agentsflow][mobile] ${msg}`, data ?? {}),

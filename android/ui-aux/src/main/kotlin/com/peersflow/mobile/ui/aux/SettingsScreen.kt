@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
@@ -54,14 +55,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import com.peersflow.mobile.wire.Palette
+import com.peersflow.mobile.wire.WakeStatus
+import kotlinx.coroutines.delay
 import java.net.URI
 import java.util.Locale
+
+private const val WAKE_STATUS_POLL_MS = 2_000L
 
 @Composable
 fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, onUnpaired: () -> Unit) {
@@ -70,6 +80,15 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, onUnpaired: () -> 
     val owner = LocalLifecycleOwner.current
 
     LaunchedEffect(Unit) { vm.unpaired.collect { onUnpaired() } }
+    // The status follows the charger, the headset and the microphone, none of which report to this screen.
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                vm.refreshWake(ctx)
+                delay(WAKE_STATUS_POLL_MS)
+            }
+        }
+    }
     DisposableEffect(owner) {
         val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) vm.refreshRole(ctx) }
         owner.lifecycle.addObserver(obs)
@@ -103,7 +122,7 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, onUnpaired: () -> 
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ServerSection(state, vm)
-            VoiceSection(state, vm)
+            VoiceSection(state, vm, ctx)
             ConnectionSection(state, vm)
             AssistantSection(state, vm, ctx)
             SamsungChecklist(ctx)
@@ -134,21 +153,48 @@ private fun KeyValue(label: String, value: String) {
     }
 }
 
+/** Off stays as readable as on: a light outline and knob on a dark track. Locked switches keep the shape, one step dimmer. */
 @Composable
-private fun SwitchRow(label: String, helper: String?, checked: Boolean, modifier: Modifier, onChange: (Boolean) -> Unit) {
+private fun switchColors() = SwitchDefaults.colors(
+    checkedThumbColor = Color(Palette.BG),
+    checkedTrackColor = Color(Palette.PRIMARY),
+    checkedBorderColor = Color(Palette.PRIMARY),
+    uncheckedThumbColor = Color(Palette.ON_BG),
+    uncheckedTrackColor = Color(Palette.BG),
+    uncheckedBorderColor = Color(Palette.MUTED),
+    disabledCheckedThumbColor = Color(Palette.BG),
+    disabledCheckedTrackColor = Color(Palette.SUBTLE),
+    disabledCheckedBorderColor = Color(Palette.SUBTLE),
+    disabledUncheckedThumbColor = Color(Palette.SUBTLE),
+    disabledUncheckedTrackColor = Color(Palette.SURFACE),
+    disabledUncheckedBorderColor = Color(Palette.SUBTLE),
+)
+
+@Composable
+private fun SwitchRow(
+    label: String,
+    helper: String?,
+    checked: Boolean,
+    modifier: Modifier,
+    onChange: (Boolean) -> Unit,
+    rowModifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        rowModifier.fillMaxWidth().heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.weight(1f)) {
-            Text(label, color = Color(Palette.ON_BG), fontSize = 15.sp)
+            Text(label, color = Color(if (enabled) Palette.ON_BG else Palette.MUTED), fontSize = 15.sp)
             if (helper != null) Text(helper, color = Color(Palette.MUTED), fontSize = 12.sp)
         }
         Switch(
             checked = checked,
             onCheckedChange = onChange,
-            modifier = modifier,
+            enabled = enabled,
+            colors = switchColors(),
+            modifier = modifier.semantics { contentDescription = label },   // the switch itself carries no text for TalkBack
         )
     }
 }
@@ -192,10 +238,24 @@ private fun ServerSection(state: SettingsUiState, vm: SettingsViewModel) {
 private fun hostOf(url: String): String = try { URI(url).host ?: url } catch (_: Exception) { url }
 
 @Composable
-private fun VoiceSection(state: SettingsUiState, vm: SettingsViewModel) {
+private fun VoiceSection(state: SettingsUiState, vm: SettingsViewModel, ctx: Context) {
     val prefs = state.prefs
     SectionCard(stringResource(R.string.section_voice)) {
         PeerDropdown(state, vm)
+        SwitchRow(
+            stringResource(R.string.live_conversation), stringResource(R.string.live_conversation_helper),
+            prefs.liveConversation, Modifier.testTag("settings_live_conversation"), { vm.setLiveConversation(ctx, it) },
+        )
+        SwitchRow(
+            stringResource(R.string.wake_word), stringResource(R.string.wake_word_helper),
+            prefs.wakeWord, Modifier.testTag("settings_wake_word"), { vm.setWakeWord(ctx, it) },
+        )
+        SwitchRow(
+            stringResource(R.string.wake_on_battery), stringResource(R.string.wake_on_battery_helper),
+            prefs.wakeOnBattery, Modifier.testTag("settings_wake_on_battery"), { vm.setWakeOnBattery(ctx, it) },
+            rowModifier = Modifier.padding(start = 16.dp), enabled = prefs.wakeWord,
+        )
+        WakeStatusLine(state.wakeStatus)
         SwitchRow(stringResource(R.string.live_stt), null, prefs.liveStt, Modifier.testTag("settings_live_stt"), vm::setLiveStt)
         SwitchRow(stringResource(R.string.speak_always), null, prefs.speakAlways, Modifier.testTag("settings_speak_always"), vm::setSpeakAlways)
         QuietHoursRow(prefs.quietFrom, prefs.quietTo, vm::setQuietHours)
@@ -210,6 +270,32 @@ private fun VoiceSection(state: SettingsUiState, vm: SettingsViewModel) {
         )
         Text(stringResource(R.string.ai_disclosure), color = Color(Palette.MUTED), fontSize = 12.sp)
     }
+}
+
+@Composable
+private fun WakeStatusLine(status: WakeStatus) {
+    val label = when (status) {
+        WakeStatus.OFF -> R.string.wake_status_off
+        WakeStatus.LISTENING -> R.string.wake_status_listening
+        WakeStatus.WAITING_FOR_POWER -> R.string.wake_status_waiting
+        WakeStatus.NEEDS_MIC -> R.string.wake_status_needs_mic
+        WakeStatus.NEEDS_ASSISTANT -> R.string.wake_status_needs_assistant
+        WakeStatus.PAUSED -> R.string.wake_status_paused
+    }
+    val color = when (status) {
+        WakeStatus.LISTENING -> Palette.OK
+        WakeStatus.NEEDS_MIC, WakeStatus.NEEDS_ASSISTANT -> Palette.WARN
+        WakeStatus.OFF, WakeStatus.WAITING_FOR_POWER, WakeStatus.PAUSED -> Palette.MUTED
+    }
+    Text(
+        stringResource(R.string.wake_status, stringResource(label)),
+        color = Color(color),
+        fontSize = 13.sp,
+        modifier = Modifier
+            .padding(start = 16.dp)
+            .testTag("settings_wake_status")
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
 }
 
 @Composable

@@ -10,6 +10,15 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlin.math.roundToLong
+/** What happens inside a live conversation; carried by [ServerEvent.VoiceLive]. */
+sealed interface LiveVoiceEvent {
+  data class State(val state: String, val detail: String?) : LiveVoiceEvent
+  data class Caption(val speaker: String, val delta: String, val startMs: Long, val endMs: Long) : LiveVoiceEvent
+  data class Brain(val phase: String, val delegationId: String, val elapsedMs: Long, val text: String?, val conversationId: String?) : LiveVoiceEvent
+  data class Closed(val reason: String, val usageSec: Long?, val costUsd: Double?) : LiveVoiceEvent
+}
 sealed interface ServerEvent {
   data class Welcome(val seq: Long, val health: ServerHealth, val serverTime: String) : ServerEvent
   data class ConversationsUpdated(val summaries: List<ConversationSummary>) : ServerEvent
@@ -21,6 +30,7 @@ sealed interface ServerEvent {
   data class Health(val health: ServerHealth) : ServerEvent
   data class Pong(val serverTime: String) : ServerEvent
   data class Error(val message: String) : ServerEvent
+  data class VoiceLive(val sessionId: String, val at: String, val event: LiveVoiceEvent) : ServerEvent
   data class Unknown(val type: String, val raw: JsonObject) : ServerEvent
 }
 object EventCodec {   // implemented in :wire by wave 0
@@ -57,9 +67,41 @@ object EventCodec {   // implemented in :wire by wave 0
       "server.health" -> ServerEvent.Health(WireJson.decodeFromJsonElement(ServerHealth.serializer(), obj.req("health")))
       "pong" -> ServerEvent.Pong(obj["serverTime"]?.jsonPrimitive?.contentOrNull ?: "")
       "error" -> ServerEvent.Error(obj["message"]?.jsonPrimitive?.contentOrNull ?: "")
+      "voice.live" -> liveEvent(obj.req("event").jsonObject)?.let {
+        ServerEvent.VoiceLive(
+          sessionId = obj.req("sessionId").jsonPrimitive.content,
+          at = obj["at"]?.jsonPrimitive?.contentOrNull ?: "",
+          event = it,
+        )
+      } ?: ServerEvent.Unknown(type, obj)
       else -> ServerEvent.Unknown(type, obj)
     }
   }
+
+  /** Null for a `kind` this build does not know (a newer Mac). */
+  private fun liveEvent(e: JsonObject): LiveVoiceEvent? = when (e["kind"]?.jsonPrimitive?.contentOrNull) {
+    "state" -> LiveVoiceEvent.State(e.req("state").jsonPrimitive.content, e.text("detail"))
+    "caption" -> LiveVoiceEvent.Caption(
+      speaker = e.req("speaker").jsonPrimitive.content,
+      delta = e.req("delta").jsonPrimitive.content,
+      startMs = e.whole("startMs") ?: 0L,
+      endMs = e.whole("endMs") ?: 0L,
+    )
+    "brain" -> LiveVoiceEvent.Brain(
+      phase = e.req("phase").jsonPrimitive.content,
+      delegationId = e.text("delegationId") ?: "",
+      elapsedMs = e.whole("elapsedMs") ?: 0L,
+      text = e.text("text"),
+      conversationId = e.text("conversationId"),
+    )
+    "closed" -> LiveVoiceEvent.Closed(e.text("reason") ?: "", e.whole("usageSec"), e["costUsd"]?.jsonPrimitive?.doubleOrNull)
+    else -> null
+  }
+
+  private fun JsonObject.text(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+
+  /** Numbers come from TypeScript, so a fraction is possible; rounded to a Long. */
+  private fun JsonObject.whole(key: String): Long? = this[key]?.jsonPrimitive?.doubleOrNull?.roundToLong()
 
   fun hello(lastSeq: Long, subscribe: Set<String>): String = buildJsonObject {
     put("type", "hello")

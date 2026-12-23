@@ -4,3 +4,7 @@ local.properties
 *.iml
 .idea/
 .kotlin/
+# fetched by third_party/fetch-sherpa.sh
+third_party/m2/
+# wake-word model, fetched by a script in wake/tools/
+wake/src/main/assets/kws/*.onnx

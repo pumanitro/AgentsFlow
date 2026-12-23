@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Quick Settings tile name; about 16 letters fit -->
+    <string name="wake_label_listening">Hi Lisa: mic on</string>
+    <string name="wake_label_off">Hi Lisa: off</string>
+    <string name="wake_label_waiting">Hi Lisa: waiting</string>
+    <string name="wake_label_paused">Hi Lisa: paused</string>
+    <string name="wake_label_setup">Hi Lisa: set up</string>
+
+    <!-- Second line of the tile; about 15 letters fit -->
+    <string name="wake_short_listening">Listening</string>
+    <string name="wake_short_off">Not listening</string>
+    <string name="wake_short_waiting">Not charging</string>
+    <string name="wake_short_paused">Mic in use</string>
+    <string name="wake_short_needs_mic">Allow the mic</string>
+    <string name="wake_short_needs_assistant">Set assistant</string>
+    <string name="wake_short_not_paired">Not paired</string>
+
+    <!-- The same in full: notification text, and what TalkBack reads for the tile -->
+    <string name="wake_detail_listening">The microphone is on</string>
+    <string name="wake_detail_off">The microphone is off</string>
+    <string name="wake_detail_waiting">Waiting for charger or headset</string>
+    <string name="wake_detail_paused">Paused while the microphone is in use</string>
+    <string name="wake_detail_needs_mic">Allow the microphone in the app’s permissions</string>
+    <string name="wake_detail_needs_assistant">Choose LISA as the phone’s assistant app</string>
+    <string name="wake_detail_not_paired">Pair with your Mac first</string>
+
+    <!-- Notification -->
+    <string name="wake_channel">Listening for “Hi Lisa”</string>
+    <string name="wake_notification_listening">Listening for “Hi Lisa”</string>
+    <string name="wake_notification_idle">“Hi Lisa” is not listening</string>
+    <string name="wake_turn_off">Turn off</string>
+</resources>

@@ -16,6 +16,7 @@ import { normalizePublicUrl, createDeviceStore } from './devices';
 import { createEventHub, type EventHub } from './events';
 import { createHeartbeat } from './heartbeat';
 import { createIdempotencyCache } from './idempotency';
+import { createLiveVoice } from './live';
 import { createFeedStore, createOutcomeWatcher } from './outcomes';
 import { createGatewayServer } from './server';
 import { createTailscaleHelper } from './tailscale';
@@ -186,6 +187,7 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
   registerRoutes(ctx);
 
   let hub: EventHub | null = null;
+  const live = createLiveVoice({ ctx, sendToDevice: (deviceId, ev) => hub?.sendToDevice(deviceId, ev) });
   const watcher = createOutcomeWatcher({
     feed,
     readLastAssistant: (conv: Conversation) => {
@@ -193,7 +195,7 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
       const file = deps.findTranscript(conv.worktreePath ?? conv.directoryPath, conv.sessionId);
       return file ? lastAssistantFromTail(readTail(file)) : null;
     },
-    onItem: (item) => hub?.broadcastFeed(item),
+    onItem: (item) => { hub?.broadcastFeed(item); live.onOutcome(item); },
     log,
   });
   hub = createEventHub({
@@ -253,6 +255,8 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
     cancelPairing() { auth.cancelPairing(); push(); },
     revokeDevice(id) {
       devices.revoke(id);
+      // Before the socket closes, so the phone still gets the reason. Its audio runs straight to the provider.
+      live.closeDevice(id, 'revoked');
       theHub.closeDevice(id);
       log('revoke', { deviceId: id, ok: true });
       push();
@@ -260,6 +264,7 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
     revokeAll() {
       const ids = devices.list().filter((d) => !d.revokedAt).map((d) => d.id);
       devices.revokeAll();
+      live.closeAll('revoked');
       for (const id of ids) theHub.closeDevice(id);
       theHub.closeAll();
       log('revoke', { deviceId: 'all', ok: true, count: ids.length });
@@ -267,11 +272,15 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
     },
     setPaused(p) {
       devices.updateSettings({ paused: !!p });
-      if (p) theHub.closeAll();
+      if (p) { live.closeAll('paused'); theHub.closeAll(); }
       log('pause', { ok: true, paused: !!p });
       push();
     },
-    setDeviceScopes(id, scopes) { devices.setScopes(id, scopes); push(); },
+    setDeviceScopes(id, scopes) {
+      devices.setScopes(id, scopes);
+      if (!devices.get(id)?.scopes.includes('talk')) live.closeDevice(id, 'scope');
+      push();
+    },
     updateSettings(patch) {
       const next: Parameters<typeof devices.updateSettings>[0] = {};
       if (patch.ownerLogin !== undefined) next.ownerLogin = patch.ownerLogin;
@@ -295,6 +304,9 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
       stopped = true;
       clearInterval(tailnetTimer);
       if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
+      // Started first (a paid voice session must get its close), awaited last: app quit does not
+      // wait for this function, so nothing below may be delayed by it.
+      const liveStopped = live.stop();
       heartbeat.stop();
       theHub.close();
       tailer.stop();
@@ -303,6 +315,7 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
       feed.flushSync();
       devices.flushSync();
       listeners.clear();
+      await liveStopped;
     },
   };
   return gateway;

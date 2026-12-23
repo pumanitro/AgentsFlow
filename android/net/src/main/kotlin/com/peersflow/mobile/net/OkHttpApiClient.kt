@@ -9,6 +9,12 @@ import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.FeedItem
 import com.peersflow.mobile.wire.FeedResponse
+import com.peersflow.mobile.wire.LiveCloseResponse
+import com.peersflow.mobile.wire.LiveSessionCreateRequest
+import com.peersflow.mobile.wire.LiveSessionCreateResponse
+import com.peersflow.mobile.wire.LiveSessionStatus
+import com.peersflow.mobile.wire.LiveTextRequest
+import com.peersflow.mobile.wire.LiveVoiceConfig
 import com.peersflow.mobile.wire.MeResponse
 import com.peersflow.mobile.wire.MessagesPage
 import com.peersflow.mobile.wire.MobileNotification
@@ -125,6 +131,26 @@ class OkHttpApiClient(
         authed(GET, listOf("notifications"), NotificationsResponse.serializer()) { it.notifications }
 
     override suspend fun dismissNotification(id: String): ApiResult<Unit> = postUnit(listOf("notifications", id, "dismiss"))
+
+    override suspend fun liveConfig(): ApiResult<LiveVoiceConfig> =
+        authed(GET, listOf("voice", "live", "config"), LiveVoiceConfig.serializer()) { it }
+
+    override suspend fun liveCreate(req: LiveSessionCreateRequest): ApiResult<LiveSessionCreateResponse> =
+        authed(
+            POST, listOf("voice", "live", "sessions"), LiveSessionCreateResponse.serializer(),
+            body = json.encodeToString(LiveSessionCreateRequest.serializer(), req),
+        ) { it }
+
+    override suspend fun liveClose(id: String, reason: String): ApiResult<LiveCloseResponse> =
+        authed(POST, listOf("voice", "live", "sessions", id, "close"), LiveCloseResponse.serializer(),
+            body = JsonObject(mapOf("reason" to JsonPrimitive(reason))).toString()) { it }
+
+    override suspend fun liveText(id: String, req: LiveTextRequest): ApiResult<Unit> =
+        authed(POST, listOf("voice", "live", "sessions", id, "text"), OkResponse.serializer(),
+            body = json.encodeToString(LiveTextRequest.serializer(), req)) { }
+
+    override suspend fun liveStatus(id: String): ApiResult<LiveSessionStatus> =
+        authed(GET, listOf("voice", "live", "sessions", id), LiveSessionStatus.serializer()) { it }
 
     /**
      * TCP connect to the gateway's host:port (3 s), then `GET /ping` with the bearer.

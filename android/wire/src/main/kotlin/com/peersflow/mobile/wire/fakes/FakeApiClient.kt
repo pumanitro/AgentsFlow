@@ -6,6 +6,12 @@ import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.FeedItem
+import com.peersflow.mobile.wire.LiveCloseResponse
+import com.peersflow.mobile.wire.LiveSessionCreateRequest
+import com.peersflow.mobile.wire.LiveSessionCreateResponse
+import com.peersflow.mobile.wire.LiveSessionStatus
+import com.peersflow.mobile.wire.LiveTextRequest
+import com.peersflow.mobile.wire.LiveVoiceConfig
 import com.peersflow.mobile.wire.MeResponse
 import com.peersflow.mobile.wire.DeviceInfo
 import com.peersflow.mobile.wire.MessageEntry
@@ -140,6 +146,43 @@ class FakeApiClient(
     override suspend fun dismissNotification(id: String): ApiResult<Unit> = answer {
         notifications.removeAll { it.id == id }
         actions += "dismiss" to id
+    }
+
+    /** Live conversation: what [liveConfig] answers, and every call received (session ids are "live-1", "live-2", ...). */
+    var liveConfig: LiveVoiceConfig = LiveVoiceConfig(
+        available = true, provider = "openai-gpt-live", model = "fake-live", voice = "fake", brainModel = "fake-brain",
+        maxSessionSec = 1800, silenceCloseSec = 120,
+    )
+    var liveAnswerSdp: String = "fake-answer"
+    val liveCreates = mutableListOf<LiveSessionCreateRequest>()
+    val liveCloses = mutableListOf<Pair<String, String>>()   // (session id, reason)
+    val liveTexts = mutableListOf<Pair<String, LiveTextRequest>>()
+
+    override suspend fun liveConfig(): ApiResult<LiveVoiceConfig> = answer { liveConfig }
+
+    override suspend fun liveCreate(req: LiveSessionCreateRequest): ApiResult<LiveSessionCreateResponse> = answer {
+        liveCreates += req
+        LiveSessionCreateResponse(
+            id = "live-${liveCreates.size}", sdp = liveAnswerSdp,
+            provider = liveConfig.provider, dataChannelLabel = liveConfig.dataChannelLabel,
+        )
+    }
+
+    override suspend fun liveClose(id: String, reason: String): ApiResult<LiveCloseResponse> = answer {
+        liveCloses += id to reason
+        LiveCloseResponse(ok = true)
+    }
+
+    override suspend fun liveText(id: String, req: LiveTextRequest): ApiResult<Unit> = answer { liveTexts += id to req }
+
+    /** Live status: scripted per session id, else [liveStatusDefault], else a "ready" status. Every call is recorded. */
+    val liveStatusAnswers = mutableMapOf<String, ApiResult<LiveSessionStatus>>()
+    var liveStatusDefault: ApiResult<LiveSessionStatus>? = null
+    val liveStatusCalls = mutableListOf<String>()
+
+    override suspend fun liveStatus(id: String): ApiResult<LiveSessionStatus> {
+        liveStatusCalls += id
+        return liveStatusAnswers[id] ?: liveStatusDefault ?: answer { LiveSessionStatus(id = id, state = "ready") }
     }
 
     override suspend fun probe(): ConnectionState = probeState

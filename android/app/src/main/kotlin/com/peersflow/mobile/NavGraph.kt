@@ -25,7 +25,7 @@ import com.peersflow.mobile.glue.isAssistantRoleHeld
 import com.peersflow.mobile.glue.requestAssistantRole
 import com.peersflow.mobile.services.Notifier
 import com.peersflow.mobile.services.ConnectionServiceControl
-import com.peersflow.mobile.services.HiLisaActivity
+import com.peersflow.mobile.services.VoiceEntry
 import com.peersflow.mobile.ui.aux.OutcomesScreen
 import com.peersflow.mobile.ui.aux.OutcomesViewModel
 import com.peersflow.mobile.ui.aux.PairingScreen
@@ -132,7 +132,7 @@ fun NavGraph(
                     HomeViewModel(AppGraph.repo, AppGraph.status, AppGraph.outbox, AppGraph.outcomes, lastFlush = AppGraph.lastFlush)
                 },
                 onOpenChat = { nav.navigate("chat/$it") },
-                onHiLisa = { ctx.startActivity(HiLisaActivity.intent(ctx, "home")) },
+                onHiLisa = { ctx.startActivity(VoiceEntry.intent(ctx, "home")) },
                 onOutcomes = { nav.navigate("outcomes") },
                 onSettings = { nav.navigate("settings") },
                 onNewChat = { nav.navigate(newChatRoute(null, null)) },
