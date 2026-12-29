@@ -17,6 +17,7 @@
  *   • add_local_peer — track a directory on this machine ("Add directory").
  *   • remove_peer — untrack a peer (files are never touched).
  *   • connect_session — open an existing remote Claude session as a pinned chat.
+ *   • fork_conversation — branch a copy of a chat on this machine (the Fork button).
  *   • routines  — list / create / update / delete / run a routine (`op`).
  *   • notify    — raise a notification in the app's bell (the `notify` tool).
  *   • hello     — the MCP server announcing it started, so main can stamp the
@@ -121,6 +122,18 @@ export interface ConnectSessionRequest {
   launcher?: string[];
 }
 
+// Branch a copy of a chat on the app's machine — the MCP twin of the Fork
+// button. With neither id, main forks the asking chat (rootConversationId).
+export interface ForkConversationRequest {
+  type: 'fork_conversation';
+  id: string;
+  rootConversationId: string;
+  conversationId?: string;
+  sessionId?: string;
+  // true = show the fork at once. Default: created in the background.
+  focus?: boolean;
+}
+
 // The `*_routine` tools. `args` is the tool call's arguments untouched: main
 // owns the routines store, so it also owns their validation (routines-mcp.ts).
 // The `mobile_*` tools: read / change the phone gateway setup in the running app.
@@ -155,6 +168,7 @@ export interface BridgeHandlers {
   onAddLocalPeer?: (req: AddLocalPeerRequest) => Promise<BridgeEnvelope>;
   onRemovePeer?: (req: RemovePeerRequest) => Promise<BridgeEnvelope>;
   onConnectSession?: (req: ConnectSessionRequest) => Promise<BridgeEnvelope>;
+  onForkConversation?: (req: ForkConversationRequest) => Promise<BridgeEnvelope>;
   onRoutines?: (req: RoutinesRequest) => Promise<BridgeEnvelope>;
   onMobile?: (req: MobileRequest) => Promise<BridgeEnvelope>;
   onNotify?: (req: NotifyRequest) => Promise<BridgeEnvelope>;
@@ -162,7 +176,7 @@ export interface BridgeHandlers {
   onDelegationStatus?: (req: DelegationStatusRequest) => Promise<BridgeEnvelope>;
 }
 
-type BridgeRequest = DelegateRequest | OpenFileRequest | ListPeersRequest | WhoamiRequest | AddRemotePeerRequest | AddLocalPeerRequest | RemovePeerRequest | ConnectSessionRequest | RoutinesRequest | MobileRequest | NotifyRequest | HelloRequest | DelegationStatusRequest;
+type BridgeRequest = DelegateRequest | OpenFileRequest | ListPeersRequest | WhoamiRequest | AddRemotePeerRequest | AddLocalPeerRequest | RemovePeerRequest | ConnectSessionRequest | ForkConversationRequest | RoutinesRequest | MobileRequest | NotifyRequest | HelloRequest | DelegationStatusRequest;
 
 function unsupported(type: string): Promise<BridgeEnvelope> {
   return Promise.resolve({ status: 'failure', error: `${type} not supported by this Peers Flow` });
@@ -227,6 +241,8 @@ export function startPeersBridge(
           run = handlers.onRemovePeer ? handlers.onRemovePeer(req as RemovePeerRequest) : unsupported('remove_peer');
         } else if (req.type === 'connect_session') {
           run = handlers.onConnectSession ? handlers.onConnectSession(req as ConnectSessionRequest) : unsupported('connect_session');
+        } else if (req.type === 'fork_conversation') {
+          run = handlers.onForkConversation ? handlers.onForkConversation(req as ForkConversationRequest) : unsupported('fork_conversation');
         } else if (req.type === 'routines') {
           run = handlers.onRoutines ? handlers.onRoutines(req as RoutinesRequest) : unsupported('routines');
         } else if (req.type === 'mobile') {

@@ -54,6 +54,7 @@ describe('delegation bridge with every handler', () => {
     onAddLocalPeer: async (r) => { seen.push(`add_local_peer:${r.path}:${r.testOnly}`); return { status: 'success', via: 'add_local_peer' }; },
     onRemovePeer: async (r) => { seen.push(`remove_peer:${r.name}`); return { status: 'success', via: 'remove_peer' }; },
     onConnectSession: async (r) => { seen.push(`connect_session:${r.peer}:${r.sessionId}:${r.fork}:${(r.launcher ?? []).join(' ')}`); return { status: 'success', via: 'connect_session' }; },
+    onForkConversation: async (r) => { seen.push(`fork_conversation:${r.rootConversationId}:${r.conversationId}:${r.sessionId}:${r.focus}`); return { status: 'success', via: 'fork_conversation' }; },
     onRoutines: async (r) => { seen.push(`routines:${r.op}:${JSON.stringify(r.args)}`); return { status: 'success', via: 'routines' }; },
     onNotify: async (r) => { seen.push(`notify:${r.rootConversationId}:${JSON.stringify(r.args)}`); return { status: 'success', via: 'notify' }; },
     onHello: async (r) => { seen.push(`hello:${r.rootConversationId}:${r.pid}:${r.startedAt}`); return { status: 'success' }; },
@@ -170,8 +171,17 @@ describe('delegation bridge with every handler', () => {
     assert.deepEqual(r, { type: 'result', id: 'ds1', envelope: { status: 'running', conversationId: 'conv-d' } });
   });
 
+  test('fork_conversation routes to its handler with the ids and the focus flag', async () => {
+    const r = await ask(JSON.stringify({ type: 'fork_conversation', id: 'fc1', rootConversationId: 'conv-9', conversationId: 'conv-x', focus: true }));
+    assert.deepEqual(r, { type: 'result', id: 'fc1', envelope: { status: 'success', via: 'fork_conversation' } });
+    assert.equal(seen[seen.length - 1], 'fork_conversation:conv-9:conv-x:undefined:true');
+    // No id at all is a valid request: main forks the asking chat.
+    await ask(JSON.stringify({ type: 'fork_conversation', id: 'fc2', rootConversationId: 'conv-9' }));
+    assert.equal(seen[seen.length - 1], 'fork_conversation:conv-9:undefined:undefined:undefined');
+  });
+
   test('every request reached exactly its handler', () => {
-    assert.deepEqual(seen, ['delegate:arrow', 'delegate:legacy', 'open_file:README.md', 'list_peers:conv-9', 'whoami:conv-9', 'add_remote_peer:patryk@h:/p', 'add_local_peer:/p/arrow:true', 'remove_peer:arrow', 'connect_session:bcfc:s-1:true:x --', 'routines:create:{"name":"Reddit daily"}', 'notify:conv-9:{"title":"  Timesheet  ","level":"action","questions":[{"text":"Days off?","kind":"yesno","extra":1}]}', 'hello:conv-9:4242:2026-10-23T05:57:00.000Z', 'delegate:long', 'delegation_status:conv-d']);
+    assert.deepEqual(seen, ['delegate:arrow', 'delegate:legacy', 'open_file:README.md', 'list_peers:conv-9', 'whoami:conv-9', 'add_remote_peer:patryk@h:/p', 'add_local_peer:/p/arrow:true', 'remove_peer:arrow', 'connect_session:bcfc:s-1:true:x --', 'routines:create:{"name":"Reddit daily"}', 'notify:conv-9:{"title":"  Timesheet  ","level":"action","questions":[{"text":"Days off?","kind":"yesno","extra":1}]}', 'hello:conv-9:4242:2026-10-23T05:57:00.000Z', 'delegate:long', 'delegation_status:conv-d', 'fork_conversation:conv-9:conv-x:undefined:true', 'fork_conversation:conv-9:undefined:undefined:undefined']);
   });
 });
 
@@ -211,6 +221,8 @@ describe('delegation bridge without the optional handlers', () => {
     assert.deepEqual(cs.envelope, { status: 'failure', error: 'connect_session not supported by this Peers Flow' });
     const ds = await askOn(JSON.stringify({ type: 'delegation_status', id: 'ds', rootConversationId: 'c', conversationId: 'x' }));
     assert.deepEqual(ds.envelope, { status: 'failure', error: 'delegation_status not supported by this Peers Flow' });
+    const fc = await askOn(JSON.stringify({ type: 'fork_conversation', id: 'fc', rootConversationId: 'c', conversationId: 'x' }));
+    assert.deepEqual(fc.envelope, { status: 'failure', error: 'fork_conversation not supported by this Peers Flow' });
     assert.equal(delegated, 0);
   });
 

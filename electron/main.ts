@@ -85,7 +85,7 @@ import * as hookguards from './hookguards/install';
 import { HOOKGUARDS_IPC } from '../shared/hookguards';
 import { readKillLogSince } from './guard/kill-log';
 import { worstMeter } from '../shared/usage';
-import { forkTitle } from '../shared/fork-title';
+import { forkConversation as forkConversationShared, forkConversationEnvelope, type ForkEnvelopeDeps } from './fork-conversation';
 import { findTranscript, latestContinuation, mungeCwd, transcriptExists as transcriptExistsUnder } from './transcript-path';
 import { computeDisplayName } from './naming';
 import { addLocalDirectory, addLocalPeerEnvelope, checkLocalDirectory, removePeerEnvelope, removeTrackedDirectory, type LocalPeersDeps } from './local-peers';
@@ -107,7 +107,7 @@ import { ensureWorkspaceTrusted } from './workspace-trust';
 import { applyRemoteJobState, getLastAgentRows, refreshNow, setPollerForeground, startPoller, stopPoller, syncWatchers, unwatchConversation, watchConversation, watcherStats } from './poller';
 import { bridgeSocketPath, buildBootstrapSystemPrompt, delegationsDir, getMcpServerInfo, writeMcpConfigForConversation, writeRemoteMcpConfig } from './mcp-bridge';
 import { buildDelegatePrompt, buildRegistry, clampDelegateTimeout, delegationRunningNote, mayNotify, NOTIFY_REFUSED, renderRegistryMarkdown, resolveChatKind } from './registry';
-import { startPeersBridge, type AddLocalPeerRequest, type AddRemotePeerRequest, type RemovePeerRequest, type DelegateRequest, type DelegationStatusRequest, type HelloRequest, type ListPeersRequest, type NotifyRequest, type OpenFileRequest, type PeersBridge, type RoutinesRequest, type WhoamiRequest, type MobileRequest, type ConnectSessionRequest } from './delegation-bridge';
+import { startPeersBridge, type AddLocalPeerRequest, type AddRemotePeerRequest, type RemovePeerRequest, type DelegateRequest, type DelegationStatusRequest, type HelloRequest, type ListPeersRequest, type NotifyRequest, type OpenFileRequest, type PeersBridge, type RoutinesRequest, type WhoamiRequest, type MobileRequest, type ConnectSessionRequest, type ForkConversationRequest } from './delegation-bridge';
 import { planConnect, connectAttachOpts, transcriptProbeArgv, expandLauncher } from './connect-session';
 import { resolveTrackedDirectory } from './local-peers';
 import { RemoteHosts, setRemoteHosts } from './remote/remote-hosts';
@@ -663,6 +663,7 @@ app.whenReady().then(() => {
       onAddLocalPeer: handleAddLocalPeer,
       onRemovePeer: handleRemovePeer,
       onConnectSession: handleConnectSession,
+      onForkConversation: handleForkConversation,
       onRoutines: handleRoutines,
       onMobile: handleMobile,
       onNotify: handleNotify,
@@ -2339,109 +2340,56 @@ ipcMain.handle('convs:spawn', async (_e, req: SpawnRequest): Promise<{ conversat
   });
 });
 
-// How long a freshly minted fork can absorb further ⑂ clicks on its source
-// before they start minting new forks again. Sized for "nothing happened, click
-// it again" on a laggy UI — a burst lands inside a few seconds — not for a
-// considered second branch minutes later. A fork with an unparseable createdAt
-// scores NaN here and fails the comparison, which mints: the safe direction.
-const FORK_DEDUPE_WINDOW_MS = 30_000;
+// Branching a copy of a chat on the same provider lives in fork-conversation.ts,
+// so the ⑂ Fork button (`convs:fork`) and the `fork_conversation` MCP tool
+// (handleForkConversation) are one code path. This is only its wiring.
+const forkDeps: ForkEnvelopeDeps = {
+  getConversations: () => store.getConversations(),
+  addConversation: (c, opts) => store.addConversation(c, opts),
+  transcriptExists: (cwd, sessionId) => transcriptExists(cwd, sessionId),
+  chatKindOf: (conv) => chatKindOf(conv),
+  codexSnapshot: (id) => codex.snapshot(id),
+  onAdded: () => { broadcastConversations(); broadcastPinnedOrder(); },
+  newId: () => uuid(),
+  now: () => Date.now(),
+  log: (message, detail) => console.log(`[agentsflow] ${message}`, detail),
+  // Only ever reached from the MCP tool with `focus: true`; the Fork button
+  // navigates by itself in the renderer.
+  show: (conv) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    mainWindow.webContents.send('navigate:openConversation', { conversationId: conv.id, directoryId: conv.directoryId });
+    try {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    } catch { /* best-effort focus */ }
+    return true;
+  },
+};
 
-// Branch a copy of an existing conversation's session ON THE SAME PROVIDER. The
-// fork gets its own conversation entry and a pre-assigned session id; the
-// transcript itself is materialized lazily on the fork's first attach, which
-// runs `claude --resume <source> --fork-session --session-id <new>`. Forking is
-// the escape hatch when the original can neither be attached nor resumed — e.g.
-// a bg daemon stuck in a crash-respawn loop: `--fork-session` branches the
-// transcript without needing the resident session at all.
-//
 // A function rather than only an IPC handler because `convs:forkTo` routes here
 // whenever the provider asked for is the one the conversation is already on.
 async function forkConversation(conversationId: string): Promise<{ conversationId: string }> {
-  const src = store.getConversations().find((c) => c.id === conversationId);
-  if (!src) throw new Error(`conversation ${conversationId} not found`);
-  if (!src.sessionId) throw new Error('source session has no sessionId yet — nothing to fork');
-  // A fork materializes from the transcript on THIS machine; v1 has no remote fork.
-  if (src.host) throw new Error('Forking is not available on remote peers yet');
-
-  if (src.provider === 'codex') {
-    const fork: Conversation = { ...src, id: uuid(), sessionId: '', provider: 'codex', daemonShort: '',
-      title: forkTitle(src.title), description: 'Forked copy', state: 'idle', status: 'idle',
-      pinned: true, attachments: [], lastResult: '', createdAt: new Date().toISOString(),
-      forkFromSessionId: src.sessionId, delegatedByConversationId: undefined, unpinnedAt: undefined,
-      // Explicit, not just spread: a legacy routine row has no chatKind of its own.
-      chatKind: chatKindOf(src) };
-    store.addConversation(fork, { afterConversationId: src.id });
-    broadcastConversations(); broadcastPinnedOrder();
-    await codex.snapshot(fork.id);
-    return { conversationId: fork.id };
-  }
-
-  // Forking is one click, but each fork that gets opened costs a *persistent*
-  // `claude --resume` PTY which lives until it has been both detached and silent
-  // past the reaper's TTL — so a user clicking ⑂ repeatedly (exactly what a
-  // sluggish UI invites) multiplies heavyweight sessions with nothing to stop it.
-  // On 2026-07-23 five forks of one session inside two minutes helped push the
-  // machine to 453/511 ptys. A fork that has never been opened has no content of
-  // its own yet, so it is indistinguishable from the one the next click would
-  // create — hand the existing one back instead of minting a duplicate.
-  //
-  // That is a DEBOUNCE, though, and it was first written as a permanent rule:
-  // one live un-opened fork per source blocked every later click on that source,
-  // forever. Deliberately branching the same session twice is legitimate — two
-  // parallel attempts from the same history — and the two failure modes are not
-  // symmetric. Reusing too eagerly silently teleports the user into somebody
-  // else's branch and leaves them no way to fork at all; reusing too rarely
-  // leaves an extra idle row they can see and delete. So bias to minting, and
-  // require all three signals to agree that this click is a repeat of the last:
-  // recent, still seeded-idle (never attached), and no transcript on disk.
-  const cutoff = Date.now() - FORK_DEDUPE_WINDOW_MS;
-  const unopened = store.getConversations().find(
-    (c) =>
-      c.forkFromSessionId === src.sessionId &&
-      c.sessionId &&
-      Date.parse(c.createdAt) >= cutoff &&
-      c.state === 'idle' &&
-      c.status === 'idle' &&
-      !transcriptExists(c.directoryPath, c.sessionId),
-  );
-  if (unopened) {
-    console.log('[agentsflow] reusing existing un-opened fork instead of creating another', {
-      from: src.id, fromSession: src.sessionId, existing: unopened.id,
-    });
-    return { conversationId: unopened.id };
-  }
-
-  const fork: Conversation = {
-    id: uuid(),
-    sessionId: uuid(),
-    daemonShort: '',
-    sessionName: '',
-    directoryId: src.directoryId,
-    directoryPath: src.directoryPath,
-    displayName: src.displayName,
-    title: forkTitle(src.title || src.description),
-    description: 'forked copy — open the chat to continue',
-    pinned: true,
-    attachments: [],
-    state: 'idle',
-    status: 'idle',
-    intent: src.intent,
-    createdAt: new Date().toISOString(),
-    lastPrompt: src.lastPrompt,
-    forkFromSessionId: src.sessionId,
-    // A fork of a routine's chat is still that routine's work, so it may notify.
-    chatKind: chatKindOf(src),
-  };
-  // The fork lands directly below its source in the pinned list, so versions
-  // of the same task stay visually grouped in their section.
-  store.addConversation(fork, { afterConversationId: src.id });
-  broadcastConversations();
-  broadcastPinnedOrder();
-  console.log('[agentsflow] forked conversation', { from: src.id, fromSession: src.sessionId, to: fork.id, toSession: fork.sessionId });
-  return { conversationId: fork.id };
+  const fork = await forkConversationShared(conversationId, forkDeps);
+  return { conversationId: fork.conversationId };
 }
 
 ipcMain.handle('convs:fork', (_e, conversationId: string) => forkConversation(conversationId));
+
+/**
+ * `fork_conversation` (MCP): the Fork button for an agent. Forks the named
+ * chat, or the asking chat when none is named, and leaves the window alone
+ * unless the call says `focus: true`.
+ */
+async function handleForkConversation(req: ForkConversationRequest): Promise<Record<string, unknown>> {
+  const envelope = await forkConversationEnvelope(
+    { conversationId: req.conversationId, sessionId: req.sessionId, focus: req.focus },
+    req.rootConversationId,
+    forkDeps,
+  );
+  console.log('[agentsflow] fork over MCP', { asker: req.rootConversationId, status: envelope.status, reason: envelope.reason, conversationId: envelope.conversationId, reused: envelope.reused, focused: envelope.focused });
+  return envelope;
+}
 
 // ---------------------------------------------------------------------------
 // Fork to the other provider
