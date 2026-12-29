@@ -134,13 +134,21 @@ export default function Terminal({ conversationId, remote = false, remoteHostLab
       // through our handler replaces that default entirely, so the dialog and
       // the dead no-op both go away.
       const openLink = (_event: MouseEvent, uri: string) => {
+        // The page may not navigate to file:, so main opens those.
+        if (/^(file:|\/)/i.test(uri)) {
+          api().openFileLink?.(uri, remoteRef.current)
+            .catch((err) => console.error('[agentsflow] openFileLink failed', err));
+          return;
+        }
         if (!/^(https?:|mailto:)/i.test(uri)) return;
         window.open(uri, '_blank', 'noopener,noreferrer');
       };
 
       const term = new xtermMod.Terminal({
         // OSC 8 hyperlinks (e.g. a GitHub PR rendered as a clickable label).
-        linkHandler: { activate: openLink },
+        // Without allowNonHttpProtocols xterm never makes a file: link clickable;
+        // openLink decides which schemes do anything.
+        linkHandler: { activate: openLink, allowNonHttpProtocols: true },
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
         fontSize: 13,
         cursorBlink: true,

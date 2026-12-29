@@ -1042,6 +1042,11 @@ export interface AgentsFlowApi {
   // on Windows, default file manager on Linux).
   revealInFinder: (targetPath: string) => Promise<{ ok: true } | { ok: false; error: string }>;
 
+  // Opens a file link clicked in a chat: pages and documents in their default
+  // app, anything else in Finder. Optional: the page hot-reloads ahead of a main
+  // process that predates the handler.
+  openFileLink?: (link: string, onRemoteHost: boolean) => Promise<void>;
+
   // Resolves a token from terminal output (absolute, `~`-prefixed, or relative
   // to `baseDir`) to an absolute path and reports whether it exists. Powers the
   // terminal's clickable-path links: only tokens that resolve to a real file or

@@ -271,6 +271,7 @@ const api: AgentsFlowApi = {
   copyImageDataToClipboard: (dataBase64) => ipcRenderer.invoke('clipboard:copyImageData', dataBase64),
   copyTextToClipboard: (text) => ipcRenderer.invoke('clipboard:writeText', text),
   revealInFinder: (targetPath) => ipcRenderer.invoke('files:revealInFinder', targetPath),
+  openFileLink: (link, onRemoteHost) => ipcRenderer.invoke('files:openLink', link, onRemoteHost),
   probePath: (baseDir, token) => ipcRenderer.invoke('files:probePath', baseDir, token),
   startFileDrag: (filePath) => ipcRenderer.invoke('files:startDrag', filePath),
 };

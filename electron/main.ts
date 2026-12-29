@@ -16,6 +16,7 @@ import * as sysmon from './sysmon';
 import * as rendererPerf from './renderer-perf';
 import { PERF_IPC } from '../shared/chat-open';
 import { revealInFinder } from './finder-reveal';
+import { planFileLink } from './file-links';
 import { buildPerfReport, reportBasename, serializeReportData } from './perf-report';
 
 const APP_NAME = 'Peers Flow';
@@ -4131,6 +4132,28 @@ ipcMain.handle('files:revealInFinder', async (_e, targetPath: string): Promise<{
   // window on macOS instead of spawning a new one per click.
   revealInFinder(targetPath);
   return { ok: true };
+});
+
+// A click on a labelled file link in a chat: opens pages and documents in their
+// default app (the browser for HTML), shows the rest in Finder. Every dead end
+// says why, because a link that silently does nothing looks broken.
+ipcMain.handle('files:openLink', async (_e, link: string, onRemoteHost: boolean): Promise<void> => {
+  const fail = (message: string, detail: string) => {
+    const opts = { type: 'info' as const, message, detail, buttons: ['OK'] };
+    void (mainWindow && !mainWindow.isDestroyed() ? dialog.showMessageBox(mainWindow, opts) : dialog.showMessageBox(opts));
+  };
+  if (typeof link !== 'string' || !link || link.length > 4096) return;
+  if (onRemoteHost) return fail('This file is on another computer', `The chat runs there, so the link cannot be opened on this Mac.\n\n${link}`);
+  const plan = planFileLink(link);
+  if (plan.action === 'missing') return fail('This file does not exist any more', plan.path);
+  if (plan.action === 'invalid') return fail('This link cannot be opened', link);
+  if (plan.action === 'reveal') return revealInFinder(plan.path);
+  try {
+    await shell.openExternal(plan.url);
+  } catch (err) {
+    console.warn('[agentsflow] opening a file link failed', plan.url, err);
+    fail('This file could not be opened', plan.url);
+  }
 });
 
 // Resolves a bare token pulled from terminal output (an absolute path, a
