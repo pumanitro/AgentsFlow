@@ -335,6 +335,26 @@ test('runOnce: repeated failures stop rotation instead of retrying all night', a
   assert.equal(switched.length, 3, 'no further attempts after the stop');
 });
 
+test('runOnce: a transient keychain failure does not count toward the three-strike stop', async () => {
+  __resetForTests();
+  let transient = true;
+  const { deps, switched } = harness({
+    percentById: { a: 99, b: 5 },
+    switchImpl: async () => { throw Object.assign(new Error('keychain read failed (timeout)'), transient ? { transient: true } : {}); },
+  });
+  for (let i = 0; i < 3; i++) await runOnce(deps);
+  assert.equal(getStatus().disabledReason, null, 'a busy keychain says nothing about the account');
+  assert.equal(getStatus().lastEvent, 'Auto-switch postponed (keychain read failed (timeout)) - will retry');
+
+  // Plain failures still get their full three strikes, and then stop it.
+  transient = false;
+  for (let i = 0; i < 2; i++) await runOnce(deps);
+  assert.equal(getStatus().disabledReason, null);
+  for (let i = 0; i < 2; i++) await runOnce(deps);
+  assert.match(getStatus().disabledReason ?? '', /rotation stopped/i);
+  assert.equal(switched.length, 6);
+});
+
 // ---------------------------------------------------------------------------
 // The loop under proof: walls the meter missed, and a login that died
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ import {
   evaluateLogin,
   isEmailAddress,
   isTokenBlob,
+  liveCopy,
   mergeOAuthAccount,
   mergeOAuthInto,
   newerCreds,
@@ -279,6 +280,25 @@ test('newerCreds: ties and unknown expiries defer to main', () => {
   assert.equal(newerCreds(creds({ expiresAt: undefined }), creds({ expiresAt: undefined })), 'main');
   // ...but a dated copy still beats an undated one.
   assert.equal(newerCreds(creds({ expiresAt: undefined }), creds({ expiresAt: 1 })), 'vault');
+});
+
+test('liveCopy: a copy that can refresh beats one that cannot, whatever the expiries say', () => {
+  const login = (expiresAt: number) => creds({ expiresAt });
+  const token = (expiresAt: number) => creds({ refreshToken: undefined, expiresAt });
+  const cases: Array<[OAuthCredentials | null, OAuthCredentials | null, 'main' | 'vault' | 'neither']> = [
+    [login(2), login(1), 'main'],
+    [login(1), login(2), 'vault'],
+    [login(1), login(1), 'main'],
+    [login(1), null, 'main'],
+    [null, login(1), 'vault'],
+    [login(1), token(9), 'main'],
+    [token(9), login(1), 'vault'],
+    [token(9), token(1), 'neither'],
+    [token(1), null, 'neither'],
+    [null, token(1), 'neither'],
+    [null, null, 'neither'],
+  ];
+  for (const [i, [main, vault, want]] of cases.entries()) assert.equal(liveCopy(main, vault), want, `case ${i}`);
 });
 
 // ---------------------------------------------------------------------------

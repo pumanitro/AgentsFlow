@@ -69,7 +69,6 @@ describe('MCP server on a remote host (bridge, no store)', () => {
   const sock = path.join(dir, 'b.sock');
   const received: Record<string, unknown>[] = [];
   const WHOAMI = { status: 'success', conversationId: 'conv-1', sessionId: 's-1', daemonShort: 'abc', directory: 'studio', directoryPath: '/Users/patryk/pf-peer', host: 'patryk@studio', hostname: 'Theos-Mac-Studio', remote: true, title: 't' };
-  const FORKED = { status: 'success', conversationId: 'c-fork', sessionId: 's-fork', title: 'V2 · T', directory: 'arrow', directoryPath: '/Users/demo/arrow', provider: 'claude', forkedFrom: { conversationId: 'conv-1', sessionId: 's-1', title: 'T' }, reused: false, focused: false, note: 'n' };
   let server: net.Server;
   let client: Client;
   // Same bridge, but a routine's chat: the only kind that may notify.
@@ -96,17 +95,6 @@ describe('MCP server on a remote host (bridge, no store)', () => {
           setTimeout(() => {
             c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope: { status: 'running', directory, conversationId: 'conv-d1', sessionId: 's-d1', summary: '(still running)', deliverable: null, error: null } })}\n`);
           }, directory === 'slow' ? 260 : 0);
-          return;
-        }
-        if (req.type === 'fork_conversation') {
-          const source = (req as { conversationId?: string }).conversationId;
-          // 'old-app': an app build from before the tool, whose bridge does not know the type.
-          const envelope = source === 'old-app'
-            ? { status: 'failure', error: 'fork_conversation not supported by this Peers Flow' }
-            : source === 'on-a-remote-peer'
-              ? { status: 'failure', reason: 'remote', conversationId: source, host: 'demo@box', error: 'Forking is not available on remote peers yet: "T" runs on demo@box, and only chats on this Mac can be forked.' }
-              : FORKED;
-          c.end(`${JSON.stringify({ type: 'result', id: req.id, envelope })}\n`);
           return;
         }
         if (req.type === 'delegation_status') {
@@ -146,13 +134,13 @@ describe('MCP server on a remote host (bridge, no store)', () => {
   test('tools/list of a casual chat has whoami, the add/remove peer tools and the routine tools, but no notify', async () => {
     const r = await client.call('tools/list');
     const tools = r.result!.tools as { name: string }[];
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'fork_conversation', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
   });
 
   test('tools/list of a routine chat includes notify', async () => {
     const r = await routine.call('tools/list');
     const tools = r.result!.tools as { name: string; inputSchema: { required?: string[] } }[];
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'fork_conversation', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'notify', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['add_local_peer', 'add_remote_peer', 'connect_session', 'create_routine', 'delegate', 'delegation_status', 'delete_routine', 'list_peers', 'list_routines', 'mobile_configure', 'mobile_status', 'notify', 'open_file', 'remove_peer', 'run_routine', 'update_routine', 'whoami']);
     assert.deepEqual(tools.find((t) => t.name === 'notify')!.inputSchema.required, ['title', 'level']);
   });
 
@@ -258,64 +246,6 @@ describe('MCP server on a remote host (bridge, no store)', () => {
     const { id: reqId, ...rest } = req!;
     assert.equal(typeof reqId, 'string');
     assert.deepEqual(rest, { type: 'connect_session', rootConversationId: 'conv-1', ...args });
-  });
-
-  test('fork_conversation sends exactly its fields and returns the app\'s envelope', async () => {
-    const args = { conversationId: 'conv-7', focus: true };
-    const r = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: args }));
-    assert.equal(r.isError, false);
-    assert.deepEqual(JSON.parse(r.text), FORKED);
-    const req = received.find((q) => q.type === 'fork_conversation' && q.conversationId === 'conv-7') as Record<string, unknown> | undefined;
-    assert.ok(req, 'bridge never saw fork_conversation');
-    const { id: reqId, ...rest } = req!;
-    assert.equal(typeof reqId, 'string');
-    assert.deepEqual(rest, { type: 'fork_conversation', rootConversationId: 'conv-1', ...args });
-    // By session id: the same request with the other key, and no focus unless it was given.
-    await client.call('tools/call', { name: 'fork_conversation', arguments: { sessionId: ' s-9 ' } });
-    const bySession = received.find((q) => q.type === 'fork_conversation' && q.sessionId === 's-9') as Record<string, unknown>;
-    const { id: _id, ...sessionRest } = bySession;
-    assert.deepEqual(sessionRest, { type: 'fork_conversation', rootConversationId: 'conv-1', sessionId: 's-9' });
-  });
-
-  test('fork_conversation with no id asks the app to fork the calling chat, in the background', async () => {
-    const before = received.length;
-    const r = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: {} }));
-    assert.equal(r.isError, false);
-    const { id: _id, ...rest } = received[before] as Record<string, unknown>;
-    // Nothing but the caller's own conversation id: no target, and no focus flag.
-    assert.deepEqual(rest, { type: 'fork_conversation', rootConversationId: 'conv-1' });
-    assert.equal(received.length, before + 1);
-  });
-
-  test('fork_conversation rejects wrong argument types without asking the app', async () => {
-    const before = received.length;
-    for (const [args, re] of [
-      [{ conversationId: 7 }, /`conversationId` must be a string/],
-      [{ sessionId: ['x'] }, /`sessionId` must be a string/],
-      [{ conversationId: 'conv-7', focus: 'yes' }, /`focus` must be a boolean/],
-      [{ conversationId: '  ' }, /`conversationId` is empty\. Leave both ids out to fork the chat that is calling\./],
-    ] as const) {
-      const r = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: args }));
-      assert.equal(r.isError, true);
-      assert.equal(JSON.parse(r.text).status, 'failure');
-      assert.match(r.text, re);
-    }
-    assert.equal(received.length, before);
-  });
-
-  test('fork_conversation: a refusal from the app (a chat on a remote peer) is a tool error the model can read', async () => {
-    const r = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: { conversationId: 'on-a-remote-peer' } }));
-    assert.equal(r.isError, true);
-    const env = JSON.parse(r.text);
-    assert.equal(env.status, 'failure');
-    assert.equal(env.reason, 'remote');
-    assert.match(env.error, /^Forking is not available on remote peers yet/);
-  });
-
-  test('fork_conversation against an app from before the tool says a restart is needed', async () => {
-    const r = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: { conversationId: 'old-app' } }));
-    assert.equal(r.isError, true);
-    assert.deepEqual(JSON.parse(r.text), { status: 'failure', error: 'The running Peers Flow app is older than this tool and cannot fork chats for an agent until it is restarted. Nothing was forked.' });
   });
 
   test('each routine tool is one `routines` bridge request with its arguments untouched', async () => {
@@ -454,9 +384,6 @@ describe('MCP server with no bridge', () => {
     const ds = textOf(await client.call('tools/call', { name: 'delegation_status', arguments: { conversationId: 'c' } }));
     assert.equal(ds.isError, true);
     assert.match(ds.text, /Checking a delegation requires the Peers Flow app/);
-    const fc = textOf(await client.call('tools/call', { name: 'fork_conversation', arguments: { conversationId: 'c' } }));
-    assert.equal(fc.isError, true);
-    assert.deepEqual(JSON.parse(fc.text), { status: 'failure', error: 'Forking a chat requires the Peers Flow app (this session has no app bridge).' });
   });
 
   test('whoami falls back to what the process can see', async () => {

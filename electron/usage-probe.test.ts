@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   __setProbeClockForTests, __setProbeHttpForTests, getUsageFromTokenProbe, needsProbe,
-  snapshotFromRateLimitHeaders, type HeaderBag,
+  snapshotFromRateLimitHeaders, tokenProbeRequest, type HeaderBag,
 } from './usage-probe';
 import type { UsageResult } from '../shared/types';
 
@@ -122,5 +122,19 @@ test('throttle, force, concurrency, failure mapping', async () => {
   } finally {
     __setProbeHttpForTests(null);
     __setProbeClockForTests(null);
+  }
+});
+
+test('tokenProbeRequest goes through the test seam and is neither cached nor swallowed', async () => {
+  const seen: string[] = [];
+  __setProbeHttpForTests(async (token) => { seen.push(token); return { status: 401, headers: { 'x-a': '1' } }; });
+  try {
+    assert.deepEqual(await tokenProbeRequest('tok'), { status: 401, headers: { 'x-a': '1' } });
+    await tokenProbeRequest('tok');
+    assert.deepEqual(seen, ['tok', 'tok']);
+    __setProbeHttpForTests(async () => { throw new Error('boom'); });
+    await assert.rejects(tokenProbeRequest('tok'), /boom/);
+  } finally {
+    __setProbeHttpForTests(null);
   }
 });

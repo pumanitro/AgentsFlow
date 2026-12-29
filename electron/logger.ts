@@ -2,6 +2,7 @@ import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { recentSlowOpsSummary } from './perf';
+import { redactSecrets, scrubFileInPlace } from './redact';
 
 // ---------- Persistent main-process logging ----------
 // Until now the main process only ever wrote to console.*, which in dev scrolls
@@ -63,6 +64,15 @@ function fmt(args: unknown[]): string {
       }
     })
     .join(' ');
+}
+
+/**
+ * The text of a log line, with credentials masked. A backstop: callers should not
+ * log secrets, but a failed child process quotes its whole argv in the Error, and
+ * that is how tokens once reached main.log.
+ */
+export function formatLogMessage(args: unknown[]): string {
+  return redactSecrets(fmt(args));
 }
 
 // ---------- Bounding the write volume ----------
@@ -230,19 +240,38 @@ function flushAllRepeats(): void {
   writeTallies(collapser.flushAll(Date.now()));
 }
 
-function writeLine(level: string, args: unknown[]): void {
-  if (!logFilePath) return;
-  const msg = fmt(args);
+/** Mirrors one console call to the file; returns the redacted text of the line. */
+function writeLine(level: string, args: unknown[]): string {
+  const msg = formatLogMessage(args);
+  if (!logFilePath) return msg;
 
   // Termination-attribution lines are always written verbatim, immediately.
   if (NEVER_COLLAPSE.test(msg)) {
     rawWrite(stamp(level, msg));
-    return;
+    return msg;
   }
 
   const { write, tallies } = collapser.record(level, msg, Date.now());
   writeTallies(tallies);
   if (write) rawWrite(stamp(level, msg));
+  return msg;
+}
+
+/**
+ * Masks tokens that earlier versions wrote into the current and previous log.
+ * One file failing must not skip the other, nor disturb startup.
+ */
+function scrubOldLogs(): void {
+  if (!logFilePath) return;
+  let masked = 0;
+  for (const file of [logFilePath, `${logFilePath}.1`]) {
+    try {
+      masked += scrubFileInPlace(file);
+    } catch {
+      /* unreadable or read-only: nothing useful to do about it here */
+    }
+  }
+  if (masked > 0) console.warn(`[agentsflow][log] masked ${masked} credential(s) left in the log files`);
 }
 
 export function getLogFilePath(): string {
@@ -331,14 +360,20 @@ export function installCrashLogging(): void {
   for (const { method, level } of levels) {
     const orig = console[method].bind(console);
     console[method] = (...args: unknown[]) => {
-      writeLine(level, args);
-      orig(...args);
+      const msg = writeLine(level, args);
+      // The terminal keeps the original values (colours, object inspection)
+      // unless they carried a credential.
+      if (msg === fmt(args)) orig(...args);
+      else orig(msg);
     };
   }
 
   console.log(
     `[agentsflow] === main process start === pid=${process.pid} electron=${process.versions.electron} node=${process.versions.node} log=${logFilePath || '(file disabled)'}`,
   );
+
+  // Off the startup path: reading two files of up to 8 MB can wait.
+  setTimeout(scrubOldLogs, 5000).unref?.();
 
   // Ordinary JS failures. We log and keep running: an uncaught exception in the
   // main process is usually non-fatal here, and exiting would kill every live

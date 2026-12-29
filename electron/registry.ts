@@ -259,22 +259,6 @@ export const TOOL_DEFS = [
     },
   },
   {
-    name: 'fork_conversation',
-    title: 'Fork a chat',
-    description:
-      'Branch a copy of a chat that lives on THIS machine, exactly like the app\'s "⑂ Fork" button: it adds a pinned chat directly below the original, titled as its next version ("V2 · …"), that carries the original\'s full history into a new session and leaves the original untouched. Name the chat with `conversationId` (as returned by whoami, delegate, delegation_status or run_routine) or with its `sessionId`; with neither, the chat that calls this tool is forked. The fork is created in the BACKGROUND: Peers Flow does not switch to it or raise its window. Pass `focus: true` only when the user asked to see the fork now. A Claude fork copies the history when it is first opened; a Codex chat forks onto a new Codex thread. A chat on a remote peer cannot be forked, and neither can a chat that has not started yet (it has no session). For a Claude chat, calling it again within 30 seconds returns the same un-opened fork (`reused: true`) instead of a duplicate.',
-    usage: 'fork_conversation({ conversationId? | sessionId?, focus? })',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        conversationId: { type: 'string', description: 'The Peers Flow conversation id of the chat to fork, as whoami / delegate / delegation_status / run_routine return it. Omit both ids to fork the chat that is calling.' },
-        sessionId: { type: 'string', description: 'Instead of conversationId: the chat\'s Claude session id (or Codex thread id), as whoami shows it.' },
-        focus: { type: 'boolean', description: 'true switches Peers Flow to the fork and raises its window. Default false: the fork is created in the background and the user\'s screen is left alone.' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'list_routines',
     title: 'List routines',
     description:
@@ -683,9 +667,6 @@ export function renderBootstrapPrompt(reg: Registry, self?: SelfInfo, kind: Chat
   );
   lines.push(
     `- When the user asks to add or track a directory on this machine as a peer, call \`${qualifiedToolName('add_local_peer')}\` (absolute path). It returns the new peer's name to delegate to. \`${qualifiedToolName('remove_peer')}\` untracks a peer (never deletes files); call it only when the user explicitly asks.`,
-  );
-  lines.push(
-    `- To branch a copy of a chat on this machine (the app's ⑂ Fork), call \`${qualifiedToolName('fork_conversation')}\` with its \`conversationId\` or \`sessionId\`; with neither it forks this chat. The fork is made in the background as a pinned chat below the original; pass \`focus: true\` only when the user asked to see it now. Chats on remote peers cannot be forked.`,
   );
   lines.push(
     `- When the user asks for something to run on a schedule ("every morning", "each Monday") or once at a set day and time ("tomorrow at 9", "on Friday"; cadence \`once\` + \`date\`), call \`${qualifiedToolName('create_routine')}\`: it adds a routine to the app's Routines tab, which starts a fresh chat in a peer at each scheduled time. \`${qualifiedToolName('list_routines')}\`, \`${qualifiedToolName('update_routine')}\` (also pauses / resumes), \`${qualifiedToolName('delete_routine')}\` and \`${qualifiedToolName('run_routine')}\` manage them. Never create, change, delete or run a routine the user did not ask for.`,

@@ -20,8 +20,6 @@
  *   • add_local_peer / remove_peer — track / untrack a peer, like "Add directory"
  *   • connect_session — open an existing remote Claude session as a pinned chat
  *                  and a card's "Remove" (bridge only; never deletes files).
- *   • fork_conversation — branch a copy of a chat on the app's machine, like the
- *                  Fork button; in the background unless asked to show it (bridge only).
  *   • list_routines / create_routine / update_routine / delete_routine / run_routine
  *                — the app's Routines tab (scheduled prompts), bridge only.
  *   • notify     — raise a notification in the app's bell (questions, to-dos,
@@ -272,43 +270,6 @@ async function toolConnectSession(raw: ConnectSessionArgs): Promise<Record<strin
   if (raw.launcher !== undefined) req.launcher = raw.launcher;
   const envelope = await bridgeRequest(req as Parameters<typeof bridgeRequest>[0], 150_000);
   if (!envelope) return textContent('Peers Flow did not respond (bridge unavailable or timed out).', true);
-  return textContent(JSON.stringify(envelope, null, 2), envelope.status === 'failure');
-}
-
-interface ForkConversationArgs { conversationId?: unknown; sessionId?: unknown; focus?: unknown }
-
-/**
- * Fork a chat through the app, which owns the store and the Fork button's
- * logic. Shape checks only; with neither id the app forks the calling chat,
- * which it knows from the root conversation id (as for whoami).
- */
-async function toolForkConversation(raw: ForkConversationArgs): Promise<Record<string, unknown>> {
-  const fail = (error: string) => textContent(JSON.stringify({ status: 'failure', error }, null, 2), true);
-  const req: Record<string, unknown> = { type: 'fork_conversation', id: `${Date.now()}-${process.pid}`, rootConversationId: ROOT_CONVERSATION_ID };
-  // null counts as left out (some clients send it for an unset optional field).
-  for (const k of ['conversationId', 'sessionId'] as const) {
-    const v = raw[k];
-    if (v === undefined || v === null) continue;
-    if (typeof v !== 'string') return fail(`\`${k}\` must be a string.`);
-    // A blank id must not quietly turn into "fork the chat that is calling".
-    if (!v.trim()) return fail(`\`${k}\` is empty. Leave both ids out to fork the chat that is calling.`);
-    req[k] = v.trim();
-  }
-  if (raw.focus !== undefined && raw.focus !== null) {
-    if (typeof raw.focus !== 'boolean') return fail('`focus` must be a boolean.');
-    req.focus = raw.focus;
-  }
-  if (!req.conversationId && !req.sessionId && !ROOT_CONVERSATION_ID) {
-    return fail('Pass `conversationId` or `sessionId`: this session has no Peers Flow chat of its own to fork.');
-  }
-  if (!BRIDGE_SOCK) return fail('Forking a chat requires the Peers Flow app (this session has no app bridge).');
-  // A Codex fork loads its new thread before the app answers, so allow for that.
-  const envelope = await bridgeRequest(req, 60_000);
-  if (!envelope) return textContent('Peers Flow did not respond (bridge unavailable or timed out).', true);
-  // This server can be newer than the running app (it is re-staged from every build, the app only on restart).
-  if (envelope.status === 'failure' && /not supported by this Peers Flow$/.test(String(envelope.error))) {
-    return fail('The running Peers Flow app is older than this tool and cannot fork chats for an agent until it is restarted. Nothing was forked.');
-  }
   return textContent(JSON.stringify(envelope, null, 2), envelope.status === 'failure');
 }
 
@@ -883,10 +844,6 @@ async function handleToolsCall(id: JsonRpcId, params: Record<string, unknown>): 
     }
     if (name === 'connect_session') {
       sendResult(id, await toolConnectSession(args as ConnectSessionArgs));
-      return;
-    }
-    if (name === 'fork_conversation') {
-      sendResult(id, await toolForkConversation(args as ForkConversationArgs));
       return;
     }
     if (name === 'delegate') {

@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRepeatCollapser, repeatKey } from './logger';
+import { createRepeatCollapser, formatLogMessage, repeatKey } from './logger';
 
 // The collapser is what stops a failing subsystem from turning the logger into
 // the outage: every console.* call is a synchronous appendFileSync, so a loop
@@ -103,4 +103,31 @@ describe('createRepeatCollapser', () => {
     // Nothing here should throw and the collapser stays usable.
     assert.equal(c.record('INFO', 'still-working', 1000).write, true);
   });
+});
+
+// The shape that put credentials in main.log: Node quotes the whole argv of a
+// failed child process in the Error it hands back. The token is synthetic.
+const TOKEN = 'sk-ant-oat01-' + 'Ab3_'.repeat(24);
+const BLOB = `{"claudeAiOauth":{"accessToken":"${TOKEN}","refreshToken":"opaque-refresh","expiresAt":1}}`;
+const LEAK = `Command failed: security add-generic-password -U -a u -s Claude Code-credentials -w ${BLOB}`;
+// Booleans, so a failing run does not print what it is checking for.
+const leaks = (s: string) => /sk-ant-|opaque-refresh/.test(s);
+
+test('formatLogMessage masks a credential in a string', () => {
+  const s = formatLogMessage(['[agentsflow][accounts] keep-warm failed', LEAK]);
+  assert.equal(leaks(s), false, 'the log line carries the credential');
+  assert.match(s, /keep-warm failed Command failed: .*"accessToken":"<redacted>".*"expiresAt":1/);
+});
+
+test('formatLogMessage masks a credential in an Error', () => {
+  assert.equal(leaks(formatLogMessage(['x', new Error(LEAK)])), false, 'the log line carries the credential');
+});
+
+test('formatLogMessage masks a credential in a nested object', () => {
+  const s = formatLogMessage([{ a: { b: [{ cmd: LEAK }] }, refreshToken: 'opaque-refresh' }]);
+  assert.equal(leaks(s), false, 'the log line carries the credential');
+});
+
+test('formatLogMessage leaves ordinary lines alone', () => {
+  assert.equal(formatLogMessage(['[agentsflow][health]', { rssMB: 12 }, 'ż']), '[agentsflow][health] {"rssMB":12} ż');
 });

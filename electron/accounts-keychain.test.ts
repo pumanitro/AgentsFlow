@@ -19,7 +19,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { configureTokenSource, freshenAccountToken, keepWarm, reconcileActive, serviceNameFor, switchTo } from './accounts';
-import type { OAuthCredentials } from './accounts';
+import type { OAuthCredentials, TokenSourceOptions } from './accounts';
+import { __setSecurityRunnerForTests, realSecurityRunner } from './keychain';
+import type { SecurityResult } from './keychain';
 import type { Account } from '../shared/types';
 
 const TEST_KEYCHAIN_ACCOUNT = 'agentsflow-selftest';
@@ -75,6 +77,7 @@ describe('credential reconciliation (keychain)', { skip: keychainUsable() ? fals
   });
 
   after(() => {
+    __setSecurityRunnerForTests(null);
     configureTokenSource(() => undefined);
     drop(MAIN);
     drop(VAULT);
@@ -313,10 +316,10 @@ describe('credential reconciliation (keychain)', { skip: keychainUsable() ? fals
   // default that makes every other case above behave as before.
 
   const tokens = new Map<string, string>();
-  const tokenMode = (entries: Array<[string, string]>) => {
+  const tokenMode = (entries: Array<[string, string]>, opts?: TokenSourceOptions) => {
     tokens.clear();
     for (const [id, t] of entries) tokens.set(id, t);
-    configureTokenSource((id) => tokens.get(id));
+    configureTokenSource((id) => tokens.get(id), opts);
   };
   const me = () => ({ accountUuid: account.accountUuid, orgId: account.orgId });
   const YEAR = Date.now() + 365 * 864e5;
@@ -366,8 +369,8 @@ describe('credential reconciliation (keychain)', { skip: keychainUsable() ? fals
     assert.deepEqual(await reconcileActive(account, [account], me), { outcome: 'in-sync', onToken: true });
   });
 
-  test('token: an empty main gets the token; emptied again right after, it reads as rejected', async () => {
-    tokenMode([[account.id, 'TOKEN-A']]);
+  test('token: an empty main gets the token; emptied again right after and refused by the server, it reads as rejected', async () => {
+    tokenMode([[account.id, 'TOKEN-A']], { verify: async () => 'dead' });
     write(MAIN, { mcpOAuth: MCP });
     write(VAULT, { claudeAiOauth: creds('survivor', 'refresh-SURVIVOR', 0) });
 
@@ -477,4 +480,437 @@ describe('credential reconciliation (keychain)', { skip: keychainUsable() ? fals
     assert.equal(tried, true, 'the daily refresh the CLI no longer gives this vault');
     assert.equal(read(MAIN).claudeAiOauth.accessToken, 'TOKEN-ACT', 'the token itself is never touched');
   });
+  // -------------------------------------------------------------------------
+  // "The keychain did not answer" is not "there is nothing there"
+  // -------------------------------------------------------------------------
+  // A busy Mac lets `security` time out. That used to read as an empty slot,
+  // which overwrote it, condemned working tokens and stopped rotation.
+
+  interface Call { key: string; seen: readonly string[] }
+  const TIMEOUT: SecurityResult = { code: null, killed: true, stdout: '', stderr: '' };
+  const FIND = 'find-generic-password';
+  const ADD = 'add-generic-password';
+
+  /** Runs `fn` with the chosen `<subcommand>:<service>` calls timing out; the rest reach the real keychain. */
+  async function withBroken<T>(
+    broken: string[] | ((c: Call) => boolean),
+    fn: () => Promise<T>,
+    answer: (args: readonly string[]) => SecurityResult = () => TIMEOUT,
+  ): Promise<{ result: T; writes: string[] }> {
+    const seen: string[] = [];
+    const isBroken = typeof broken === 'function' ? broken : (c: Call) => broken.includes(c.key);
+    __setSecurityRunnerForTests(async (args, timeoutMs) => {
+      const key = `${args[0]}:${args[args.indexOf('-s') + 1]}`;
+      const hit = isBroken({ key, seen });
+      seen.push(key);
+      return hit ? answer(args) : realSecurityRunner(args, timeoutMs);
+    });
+    try {
+      const result = await fn();
+      return { result, writes: seen.filter((k) => !k.startsWith(FIND)) };
+    } finally {
+      __setSecurityRunnerForTests(null);
+    }
+  }
+
+  /** A second account that is not the login recorded in ~/.claude.json. */
+  const otherTarget = (): Account => ({
+    ...account, id: 'other-target', accountUuid: 'target-person', email: 'target@gmail.com', configDir: secondVault(),
+  });
+
+  test('an unreadable main or vault decides nothing and leaves both slots alone', async () => {
+    tokenMode([]);
+    for (const service of [MAIN, VAULT]) {
+      write(MAIN, { claudeAiOauth: creds('main-access', 'refresh-MAIN', service === MAIN ? 0 : 100), mcpOAuth: MCP });
+      write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 50), mcpOAuth: MCP });
+      const before = [read(MAIN), read(VAULT)];
+
+      const { result, writes } = await withBroken([`${FIND}:${service}`], () => reconcileActive(account, [account], me));
+
+      assert.equal(result.outcome, 'unreadable', service);
+      assert.deepEqual(writes, []);
+      assert.deepEqual([read(MAIN), read(VAULT)], before);
+    }
+  });
+
+  test('token: an unreadable signed-in slot right after an install is not a rejection', async () => {
+    tokenMode([[account.id, 'TOKEN-A']], { verify: async () => 'dead' });
+    write(MAIN, { mcpOAuth: MCP });
+    write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 0) });
+    assert.equal((await reconcileActive(account, [account], me)).outcome, 'installed-token');
+
+    const { result, writes } = await withBroken([`${FIND}:${MAIN}`], () => reconcileActive(account, [account], me));
+
+    assert.equal(result.outcome, 'unreadable');
+    assert.deepEqual(writes, []);
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'TOKEN-A');
+    assert.equal(read(MAIN).mcpOAuth['srv|h'].accessToken, 'mcp-keep');
+  });
+
+  for (const [name, verify] of [
+    ['server says alive', async () => 'alive' as const],
+    ['no verdict to be had', undefined],
+    ['the check itself throws', async () => { throw new Error('offline'); }],
+  ] as const) {
+    test(`token: emptied right after an install, ${name}: the token goes back`, async () => {
+      tokenMode([[account.id, 'TOKEN-A']], { verify });
+      write(MAIN, { mcpOAuth: MCP });
+      write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 0) });
+      assert.equal((await reconcileActive(account, [account], me)).outcome, 'installed-token');
+
+      write(MAIN, { mcpOAuth: MCP });
+      assert.equal((await reconcileActive(account, [account], me)).outcome, 'installed-token');
+      assert.equal(read(MAIN).claudeAiOauth.accessToken, 'TOKEN-A');
+      assert.equal(read(MAIN).mcpOAuth['srv|h'].accessToken, 'mcp-keep');
+      assert.equal(read(VAULT).claudeAiOauth.refreshToken, 'refresh-VAULT');
+    });
+  }
+
+  test('token: the third emptying in a row stops the re-install loop', async () => {
+    tokenMode([[account.id, 'TOKEN-A']], { verify: async () => 'alive' });
+    write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 0) });
+    const emptied = async () => {
+      write(MAIN, { mcpOAuth: MCP });
+      return withBroken([], () => reconcileActive(account, [account], me));
+    };
+    assert.equal((await emptied()).result.outcome, 'installed-token', 'the first install');
+    assert.equal((await emptied()).result.outcome, 'installed-token', 'emptied once');
+    assert.equal((await emptied()).result.outcome, 'installed-token', 'emptied twice');
+
+    const third = await emptied();
+    assert.equal(third.result.outcome, 'failed');
+    assert.match((third.result as { error: string }).error, /keeps clearing/);
+    assert.deepEqual(third.writes, []);
+    assert.equal(read(MAIN).claudeAiOauth, undefined);
+
+    // Seeing the token in place once ends the streak.
+    write(MAIN, { claudeAiOauth: { accessToken: 'TOKEN-A', expiresAt: YEAR }, mcpOAuth: MCP });
+    assert.equal((await reconcileActive(account, [account], me)).outcome, 'in-sync');
+    assert.equal((await emptied()).result.outcome, 'installed-token');
+  });
+
+  test('token: a login that lands while the server is being asked is not overwritten', async () => {
+    tokenMode([[account.id, 'TOKEN-A']], {
+      verify: async () => {
+        write(MAIN, { claudeAiOauth: creds('new-login', 'refresh-NEW', 0), mcpOAuth: MCP });
+        return 'unknown';
+      },
+    });
+    write(MAIN, { mcpOAuth: MCP });
+    write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 100) });
+    assert.equal((await reconcileActive(account, [account], me)).outcome, 'installed-token');
+
+    write(MAIN, { mcpOAuth: MCP });
+    const stranger = () => ({ accountUuid: 'someone-else', orgId: 'their-org' });
+    assert.equal((await reconcileActive(account, [account], stranger)).outcome, 'foreign');
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'new-login');
+  });
+
+  test('a token that is not loaded yet gives unreadable, with nothing written', async () => {
+    tokenMode([], { isPending: (id) => id === account.id });
+    write(MAIN, { claudeAiOauth: { accessToken: 'TOKEN-A', expiresAt: YEAR }, mcpOAuth: MCP });
+    write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 0) });
+
+    const { result, writes } = await withBroken([], () => reconcileActive(account, [account], me));
+
+    assert.equal(result.outcome, 'unreadable');
+    assert.deepEqual(writes, []);
+    await assert.rejects(
+      switchTo(account.id, { accounts: [account], activeId: null, onSwitched: () => {} }),
+      (err: Error & { transient?: boolean }) => err.transient === true,
+    );
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'TOKEN-A');
+  });
+
+  test('a refresh-less blob in the signed-in slot is never copied into a vault', async () => {
+    // No token on offer (rejected, or removed), but its copy is still in main,
+    // with an expiry a year out that used to count as "newer".
+    tokenMode([]);
+    write(MAIN, { claudeAiOauth: { accessToken: 'TOKEN-A', expiresAt: YEAR }, mcpOAuth: MCP });
+    write(VAULT, { claudeAiOauth: creds('vault-access', 'refresh-VAULT', 0) });
+
+    const result = await reconcileActive(account, [account], me);
+
+    assert.equal(result.outcome, 'repaired-main');
+    assert.equal(read(VAULT).claudeAiOauth.refreshToken, 'refresh-VAULT');
+    assert.equal(read(MAIN).claudeAiOauth.refreshToken, 'refresh-VAULT');
+    assert.equal(read(MAIN).mcpOAuth['srv|h'].accessToken, 'mcp-keep');
+  });
+
+  test('a refreshing login in main heals a vault that only holds a token copy', async () => {
+    tokenMode([]);
+    write(MAIN, { claudeAiOauth: creds('cli-access', 'refresh-CLI', 0), mcpOAuth: MCP });
+    write(VAULT, { claudeAiOauth: { accessToken: 'TOKEN-A', expiresAt: YEAR } });
+    const mainBefore = read(MAIN);
+
+    const result = await reconcileActive(account, [account], me);
+
+    assert.equal(result.outcome, 'adopted-main');
+    assert.equal(read(VAULT).claudeAiOauth.refreshToken, 'refresh-CLI');
+    assert.deepEqual(read(MAIN), mainBefore);
+  });
+
+  test('no copy that can refresh: a token in main keeps running, an old copy in the vault alone is signed out', async () => {
+    tokenMode([]);
+    write(VAULT, { claudeAiOauth: { accessToken: 'TOKEN-OLD', expiresAt: YEAR } });
+    write(MAIN, { claudeAiOauth: { accessToken: 'TOKEN-A', expiresAt: YEAR + 1 }, mcpOAuth: MCP });
+    const running = await withBroken([], () => reconcileActive(account, [account], me));
+    assert.equal(running.result.outcome, 'in-sync');
+    assert.deepEqual(running.writes, []);
+
+    write(MAIN, { mcpOAuth: MCP });
+    const gone = await withBroken([], () => reconcileActive(account, [account], me));
+    assert.equal(gone.result.outcome, 'signed-out');
+    assert.match((gone.result as { error: string }).error, /only a copy of an old token is left/);
+    assert.deepEqual(gone.writes, []);
+  });
+
+  test('a switch with an unreadable main rejects as transient and writes nothing', async () => {
+    tokenMode([]);
+    const target = otherTarget();
+    write(MAIN, { claudeAiOauth: creds('prev', 'refresh-PREV', 0), mcpOAuth: MCP });
+    write(VAULT2, { claudeAiOauth: creds('target-access', 'refresh-TARGET', 0) });
+    let switched = false;
+
+    const { result: err, writes } = await withBroken([`${FIND}:${MAIN}`], () =>
+      switchTo(target.id, { accounts: [target], activeId: null, onSwitched: () => { switched = true; } })
+        .then(() => null, (e: Error & { transient?: boolean }) => e));
+
+    assert.equal(err?.transient, true);
+    assert.deepEqual(writes, []);
+    assert.equal(switched, false);
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'prev');
+    assert.equal(read(MAIN).mcpOAuth['srv|h'].accessToken, 'mcp-keep');
+  });
+
+  test('a switch whose target vault does not answer is transient, not "signed out"', async () => {
+    tokenMode([]);
+    const target = otherTarget();
+    write(MAIN, { claudeAiOauth: creds('prev', 'refresh-PREV', 0) });
+    write(VAULT2, { claudeAiOauth: creds('target-access', 'refresh-TARGET', 0) });
+
+    await withBroken([`${FIND}:${VAULT2}`], () => assert.rejects(
+      switchTo(target.id, { accounts: [target], activeId: null, onSwitched: () => {} }),
+      (err: Error & { transient?: boolean }) => err.transient === true,
+    ));
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'prev');
+  });
+
+  test('a switch whose write succeeded is committed even if the check after it gets no answer', async () => {
+    // Stopping there would leave the target's login in main under the outgoing
+    // account's name, and the next tick would copy it into the wrong vault.
+    tokenMode([]);
+    const target = otherTarget();
+    write(MAIN, { claudeAiOauth: creds('prev', 'refresh-PREV', 0), mcpOAuth: MCP });
+    write(VAULT2, { claudeAiOauth: creds('target-access', 'refresh-TARGET', 0) });
+    let switched = false;
+
+    await withBroken(
+      (c) => c.key === `${FIND}:${MAIN}` && c.seen.includes(`${ADD}:${MAIN}`),
+      () => switchTo(target.id, { accounts: [target], activeId: null, onSwitched: () => { switched = true; } }),
+    );
+
+    assert.equal(switched, true);
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'target-access');
+  });
+
+  test('a failed main write rejects without the access token in the message', async () => {
+    tokenMode([]);
+    const target = otherTarget();
+    write(MAIN, { claudeAiOauth: creds('prev', 'refresh-PREV', 0) });
+    write(VAULT2, { claudeAiOauth: creds('target-access', 'refresh-TARGET', 0) });
+
+    const { result: err } = await withBroken([`${ADD}:${MAIN}`], () =>
+      switchTo(target.id, { accounts: [target], activeId: null, onSwitched: () => {} })
+        .then(() => null, (e: Error & { transient?: boolean }) => e),
+    // The worst case: `security` echoing what it was given.
+    (args) => ({ code: 1, killed: false, stdout: '', stderr: `cannot store ${args[args.length - 1]}` }));
+
+    assert.ok(err, 'the switch must reject');
+    assert.equal(err.transient, true);
+    assert.ok(!String(err.stack).includes('target-access') && !err.message.includes('refresh-TARGET'));
+    assert.equal(read(MAIN).claudeAiOauth.accessToken, 'prev');
+  });
+
+  test('keep-warm leaves accounts alone while main cannot be read', async () => {
+    // Refresh-less, so an attempt would fail before any socket and log its warning.
+    tokenMode([]);
+    write(MAIN, { claudeAiOauth: creds('someone-else', 'refresh-OTHER', 0) });
+    write(VAULT, { claudeAiOauth: { accessToken: 'vault-access', expiresAt: FAR } });
+    for (const activeId of [account.id, null]) {
+      const { result } = await withBroken([`${FIND}:${MAIN}`], () =>
+        watchRefreshes('keep-warm failed', () => keepWarm([standby('warm-unread')], activeId)));
+      assert.equal(result.tried, false, 'whether the CLI holds this login is unknown');
+    }
+  });
+
+  test('a refresh token is not spent when the vault that must store the new one does not answer', async () => {
+    tokenMode([]);
+    write(MAIN, { claudeAiOauth: creds('someone-else', 'refresh-OTHER', 0) });
+    write(VAULT, { claudeAiOauth: { accessToken: 'vault-access', expiresAt: FAR } });
+    const realWarn = console.warn;
+    let error = '';
+    console.warn = (...args: unknown[]) => {
+      if (String(args[0]).includes('keep-warm failed')) error = String((args[1] as { error: string }).error);
+    };
+    try {
+      await withBroken(
+        (c) => c.key === `${FIND}:${VAULT}` && c.seen.includes(c.key),
+        () => keepWarm([standby('warm-vault')], null),
+      );
+    } finally {
+      console.warn = realWarn;
+    }
+    assert.match(error, /^keychain read failed/, 'stopped by the keychain, before the refresh');
+  });
+  // -------------------------------------------------------------------------
+  // A switch whose write to main was cut off, yet landed
+  // -------------------------------------------------------------------------
+  // `security` being killed does not undo what the keychain already did. Main
+  // may then hold the target's login while ~/.claude.json still names the
+  // outgoing account, and mirroring main would destroy the outgoing vault.
+  // These need a ~/.claude.json of their own, and `security` finds the login
+  // keychain through $HOME, so they run on a keychain held in memory.
+
+  interface Sandbox {
+    outgoing: Account;
+    target: Account;
+    slots: Map<string, string>;
+    slot: (service: string) => any;
+    /** What the next calls do; undefined lets one through. */
+    fault: ((key: string) => 'killed' | 'killed-after' | undefined) | null;
+    signedInAs: () => string;
+    switchToTarget: () => Promise<Account>;
+  }
+
+  async function inSandbox(fn: (box: Sandbox) => Promise<void>): Promise<void> {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsflow-home-'));
+    const realHome = process.env.HOME;
+    const member = (id: string): Account => {
+      const configDir = path.join(home, id);
+      const oauthAccount = { accountUuid: `${id}-person`, organizationUuid: `${id}-org` };
+      fs.mkdirSync(configDir);
+      fs.writeFileSync(path.join(configDir, '.claude.json'), JSON.stringify({ oauthAccount }));
+      return { ...account, id, email: `${id}@gmail.com`, configDir, accountUuid: oauthAccount.accountUuid, orgId: oauthAccount.organizationUuid };
+    };
+    const outgoing = member('outgoing');
+    const target = member('target');
+    fs.copyFileSync(path.join(outgoing.configDir, '.claude.json'), path.join(home, '.claude.json'));
+    const slots = new Map<string, string>([
+      [MAIN, JSON.stringify({ claudeAiOauth: creds('out-access', 'refresh-OUT', 0), mcpOAuth: MCP })],
+      [serviceNameFor(outgoing.configDir), JSON.stringify({ claudeAiOauth: creds('out-access', 'refresh-OUT', 0) })],
+      // The later expiry is what would make it win a comparison with the outgoing vault.
+      [serviceNameFor(target.configDir), JSON.stringify({ claudeAiOauth: creds('target-access', 'refresh-TARGET', 100) })],
+    ]);
+    const box: Sandbox = {
+      outgoing, target, slots, fault: null,
+      slot: (service) => JSON.parse(slots.get(service) ?? 'null'),
+      signedInAs: () => JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')).oauthAccount.accountUuid,
+      switchToTarget: () => switchTo(target.id, { accounts: [outgoing, target], activeId: outgoing.id, onSwitched: () => {} }),
+    };
+    __setSecurityRunnerForTests(async (args) => {
+      const service = args[args.indexOf('-s') + 1];
+      const fault = box.fault?.(`${args[0]}:${service}`);
+      if (fault === 'killed') return TIMEOUT;
+      if (args[0] === ADD) slots.set(service, args[args.length - 1]);
+      if (fault) return TIMEOUT;
+      if (args[0] === FIND && !slots.has(service)) return { code: 44, killed: false, stdout: '', stderr: '' };
+      return { code: 0, killed: false, stdout: args[0] === FIND ? `${slots.get(service)}\n` : '', stderr: '' };
+    });
+    process.env.HOME = home;
+    try {
+      await fn(box);
+    } finally {
+      if (realHome === undefined) delete process.env.HOME;
+      else process.env.HOME = realHome;
+      __setSecurityRunnerForTests(null);
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  const isTransient = (err: Error & { transient?: boolean }) => err.transient === true;
+
+  /** The switch's write lands, but neither it nor the look afterwards gets an answer. */
+  async function landUnseen(box: Sandbox): Promise<void> {
+    let wrote = false;
+    box.fault = (key) => {
+      if (key === `${ADD}:${MAIN}`) { wrote = true; return 'killed-after'; }
+      return wrote && key === `${FIND}:${MAIN}` ? 'killed' : undefined;
+    };
+    await assert.rejects(box.switchToTarget(), isTransient);
+    box.fault = null;
+    assert.equal(box.slot(MAIN).claudeAiOauth.accessToken, 'target-access', 'the write landed');
+    assert.equal(box.signedInAs(), 'outgoing-person', 'under the old name');
+  }
+
+  const outgoingIntact = (box: Sandbox) =>
+    assert.equal(box.slot(serviceNameFor(box.outgoing.configDir)).claudeAiOauth.refreshToken, 'refresh-OUT', 'the outgoing login must survive');
+
+  test('cut-off write that landed: the switch carries on, identity included', () => inSandbox(async (box) => {
+    tokenMode([]);
+    box.fault = (key) => (key === `${ADD}:${MAIN}` ? 'killed-after' : undefined);
+    assert.equal((await box.switchToTarget()).id, 'target');
+    assert.equal(box.slot(MAIN).claudeAiOauth.accessToken, 'target-access');
+    assert.equal(box.slot(MAIN).mcpOAuth['srv|h'].accessToken, 'mcp-keep');
+    assert.equal(box.signedInAs(), 'target-person');
+    outgoingIntact(box);
+  }));
+
+  test('cut-off write that did not land: the original error, and nothing changed', () => inSandbox(async (box) => {
+    tokenMode([]);
+    box.fault = (key) => (key === `${ADD}:${MAIN}` ? 'killed' : undefined);
+    await assert.rejects(box.switchToTarget(), (err: Error & { op?: string; transient?: boolean }) => isTransient(err) && err.op === 'write');
+    assert.equal(box.slot(MAIN).claudeAiOauth.accessToken, 'out-access');
+    assert.equal(box.signedInAs(), 'outgoing-person');
+    outgoingIntact(box);
+  }));
+
+  test('landed unseen: the next reconcile finishes the switch instead of mirroring main', () => inSandbox(async (box) => {
+    tokenMode([]);
+    await landUnseen(box);
+    const pool = [box.outgoing, box.target];
+    assert.deepEqual(await reconcileActive(box.outgoing, pool), { outcome: 'foreign', ownerAccountId: 'target' });
+    outgoingIntact(box);
+    assert.equal(box.signedInAs(), 'target-person', 'or the next rotation by the CLI would be misfiled');
+    assert.equal((await reconcileActive(box.target, pool)).outcome, 'in-sync');
+  }));
+
+  test('landed unseen, outgoing account on a one-year token: its vault is spared too', () => inSandbox(async (box) => {
+    tokenMode([]);
+    await landUnseen(box);
+    tokenMode([[box.outgoing.id, 'TOKEN-OUT']]);
+    const result = await reconcileActive(box.outgoing, [box.outgoing, box.target]);
+    assert.deepEqual(result, { outcome: 'foreign', ownerAccountId: 'target' });
+    outgoingIntact(box);
+  }));
+
+  test('landed unseen, then the switch is retried: no sync-back into the outgoing vault', () => inSandbox(async (box) => {
+    tokenMode([]);
+    await landUnseen(box);
+    await box.switchToTarget();
+    outgoingIntact(box);
+    assert.equal(box.signedInAs(), 'target-person');
+  }));
+
+  test('landed unseen, then the daily keep-warm sweep: the outgoing vault is spared', () => inSandbox(async (box) => {
+    tokenMode([]);
+    await landUnseen(box);
+    // Only the active account's branch may run: a standby one would really refresh.
+    box.fault = (key) => (key === `${FIND}:${serviceNameFor(box.target.configDir)}` ? 'killed' : undefined);
+    await keepWarm([box.outgoing, box.target], box.outgoing.id);
+    outgoingIntact(box);
+  }));
+
+  test('mirroring main waits for a silent vault next door, but not for a corrupt one', () => inSandbox(async (box) => {
+    tokenMode([]);
+    const neighbour = serviceNameFor(box.target.configDir);
+    box.slots.set(MAIN, JSON.stringify({ claudeAiOauth: creds('cli-new', 'refresh-CLI', 200) }));
+    box.fault = (key) => (key === `${FIND}:${neighbour}` ? 'killed' : undefined);
+    assert.equal((await reconcileActive(box.outgoing, [box.outgoing, box.target])).outcome, 'unreadable');
+    outgoingIntact(box);
+
+    box.fault = null;
+    box.slots.set(neighbour, 'not json');
+    assert.equal((await reconcileActive(box.outgoing, [box.outgoing, box.target])).outcome, 'adopted-main');
+  }));
 });

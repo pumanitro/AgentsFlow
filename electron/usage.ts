@@ -10,12 +10,12 @@
 //   anthropic-beta: oauth-2025-04-20
 // Response carries a clean `limits[]` array we normalise into UsageMeter rows.
 
-import { execFile } from 'child_process';
 import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import type { UsageMeter, UsageResult, UsageSnapshot } from '../shared/types';
+import { readKeychainJson } from './keychain';
 
 const KEYCHAIN_SERVICE = 'Claude Code-credentials';
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
@@ -35,14 +35,12 @@ interface OAuthCreds {
 let cache: { result: UsageResult; atMs: number } | null = null;
 let inflight: Promise<UsageResult> | null = null;
 
-function execFileP(cmd: string, args: string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve(stdout);
-    });
-  });
-}
+// "No credentials" and "the keychain did not answer" are different answers: the
+// second says nothing about the account, so it must not read as signed out.
+type CredsRead =
+  | { state: 'found'; creds: OAuthCreds }
+  | { state: 'missing' }
+  | { state: 'unreadable'; kind: string };
 
 // Read Claude Code's OAuth credentials. Prefer the macOS keychain (where the CLI
 // stores them on darwin); fall back to the plaintext credentials file used on
@@ -53,42 +51,42 @@ function execFileP(cmd: string, args: string[], timeoutMs: number): Promise<stri
 // passed instead, so the Accounts panel can show meters for an account without
 // having to switch into it first. The file fallback only applies to the main
 // slot: a vault account has no plaintext counterpart.
-async function readCreds(service: string = KEYCHAIN_SERVICE): Promise<OAuthCreds | null> {
+async function readCreds(service: string = KEYCHAIN_SERVICE): Promise<CredsRead> {
+  let nothing: CredsRead = { state: 'missing' };
   // 1) macOS keychain
   if (process.platform === 'darwin') {
-    try {
-      const raw = await execFileP('security', ['find-generic-password', '-s', service, '-w'], 4000);
-      const creds = parseCreds(raw);
-      if (creds) return creds;
-    } catch (err) {
+    const r = await readKeychainJson({ service, timeoutMs: 4000 });
+    if (r.state === 'found') {
+      const creds = parseCreds(r.json);
+      if (creds) return { state: 'found', creds };
+    } else if (r.state === 'unreadable') {
+      nothing = { state: 'unreadable', kind: r.kind };
       // eslint-disable-next-line no-console
-      console.warn('[agentsflow][usage] keychain read failed', (err as Error)?.message ?? err);
+      console.warn('[agentsflow][usage] keychain read failed', { service, kind: r.kind });
     }
   }
-  if (service !== KEYCHAIN_SERVICE) return null;
+  if (service !== KEYCHAIN_SERVICE) return nothing;
   // 2) ~/.claude/.credentials.json fallback
   try {
     const p = path.join(os.homedir(), '.claude', '.credentials.json');
     const raw = fs.readFileSync(p, 'utf8');
-    const creds = parseCreds(raw);
-    if (creds) return creds;
+    const creds = parseCreds(JSON.parse(raw));
+    if (creds) return { state: 'found', creds };
   } catch { /* not present — fine */ }
-  return null;
+  return nothing;
 }
 
-function parseCreds(raw: string): OAuthCreds | null {
-  try {
-    const j = JSON.parse(raw);
-    const o = j?.claudeAiOauth ?? j;
-    if (o && typeof o.accessToken === 'string' && o.accessToken) {
-      return {
-        accessToken: o.accessToken,
-        expiresAt: typeof o.expiresAt === 'number' ? o.expiresAt : undefined,
-        subscriptionType: typeof o.subscriptionType === 'string' ? o.subscriptionType : undefined,
-        rateLimitTier: typeof o.rateLimitTier === 'string' ? o.rateLimitTier : undefined,
-      };
-    }
-  } catch { /* fall through */ }
+function parseCreds(json: unknown): OAuthCreds | null {
+  const j = json as any;
+  const o = j?.claudeAiOauth ?? j;
+  if (o && typeof o.accessToken === 'string' && o.accessToken) {
+    return {
+      accessToken: o.accessToken,
+      expiresAt: typeof o.expiresAt === 'number' ? o.expiresAt : undefined,
+      subscriptionType: typeof o.subscriptionType === 'string' ? o.subscriptionType : undefined,
+      rateLimitTier: typeof o.rateLimitTier === 'string' ? o.rateLimitTier : undefined,
+    };
+  }
   return null;
 }
 
@@ -178,10 +176,14 @@ export function normalizeUsageJson(json: unknown, fetchedAt: string, plan?: stri
 }
 
 async function doFetch(service: string = KEYCHAIN_SERVICE): Promise<UsageResult> {
-  const creds = await readCreds(service);
-  if (!creds) {
+  const read = await readCreds(service);
+  if (read.state === 'unreadable') {
+    return { ok: false, reason: 'network', error: `Keychain did not answer (${read.kind}).` };
+  }
+  if (read.state === 'missing') {
     return { ok: false, reason: 'no-auth', error: 'Not signed in to Claude Code (no credentials found).' };
   }
+  const { creds } = read;
   if (creds.expiresAt && creds.expiresAt < Date.now()) {
     // Let the request run anyway (the token may still be honoured briefly), but
     // if it 401s we report it as expired below.

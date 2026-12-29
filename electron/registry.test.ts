@@ -193,43 +193,6 @@ describe('connect_session tool', () => {
   });
 });
 
-describe('fork_conversation tool', () => {
-  test('is listed for every chat kind, right after connect_session, with no required argument', () => {
-    for (const kind of ['chat', 'routine', 'voice'] as const) {
-      const def = toolDefsFor(kind).find((t) => t.name === 'fork_conversation');
-      assert.ok(def, `fork_conversation missing for ${kind}`);
-      const schema = def!.inputSchema as unknown as { required?: readonly string[]; additionalProperties: boolean; properties: Record<string, { type: string; description: string }> };
-      // No id means "fork the chat that is calling", so nothing is required.
-      assert.equal(schema.required, undefined);
-      assert.equal(schema.additionalProperties, false);
-      assert.deepEqual(Object.keys(schema.properties), ['conversationId', 'sessionId', 'focus']);
-      assert.equal(schema.properties.conversationId.type, 'string');
-      assert.equal(schema.properties.sessionId.type, 'string');
-      assert.equal(schema.properties.focus.type, 'boolean');
-      assert.match(schema.properties.focus.description, /Default false/);
-    }
-    const names = TOOL_DEFS.map((t) => t.name);
-    assert.equal(names.indexOf('fork_conversation'), names.indexOf('connect_session') + 1);
-  });
-
-  test('its description says it works in the background and not on remote peers', () => {
-    const def = TOOL_DEFS.find((t) => t.name === 'fork_conversation')!;
-    assert.match(def.description, /BACKGROUND/);
-    assert.match(def.description, /`focus: true` only when the user asked/);
-    assert.match(def.description, /remote peer cannot be forked/);
-    assert.match(def.description, /For a Claude chat, calling it again within 30 seconds returns the same un-opened fork/);
-    assert.equal(def.usage, 'fork_conversation({ conversationId? | sessionId?, focus? })');
-  });
-
-  test('the bootstrap prompt of every chat kind names the tool', () => {
-    for (const kind of ['chat', 'routine', 'voice'] as const) {
-      const out = renderBootstrapPrompt(buildRegistry([]), undefined, kind);
-      assert.match(out, /call `mcp__peersflow__fork_conversation` with its `conversationId` or `sessionId`; with neither it forks this chat\./, kind);
-      assert.match(out, /pass `focus: true` only when the user asked to see it now/, kind);
-    }
-  });
-});
-
 describe('delegate wait limit', () => {
   test('honours the caller up to 6 hours, defaults to 5 minutes', () => {
     assert.equal(clampDelegateTimeout(14_400_000), 14_400_000); // 4 h, once cut to 30 min

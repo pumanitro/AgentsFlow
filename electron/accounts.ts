@@ -43,6 +43,9 @@ import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import type { Account, ProbeAccountResult } from '../shared/types';
+import { deleteKeychainItem, KeychainError, readKeychainJson, writeKeychainItem } from './keychain';
+import type { KeychainJsonRead } from './keychain';
+import type { TokenVerdict } from './token-guard';
 
 const MAIN_SERVICE = 'Claude Code-credentials';
 // Pre-switch snapshot of the main slot. Lives in the keychain rather than a file
@@ -103,15 +106,6 @@ export function keychainAccount(): string {
 // Small process/HTTP helpers
 // ---------------------------------------------------------------------------
 
-function execFileP(cmd: string, args: string[], timeoutMs = 8000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve(stdout);
-    });
-  });
-}
-
 function httpPostForm(url: string, form: Record<string, string>): Promise<{ status: number; body: string }> {
   const payload = new URLSearchParams(form).toString();
   return new Promise((resolve, reject) => {
@@ -142,31 +136,36 @@ function httpPostForm(url: string, form: Record<string, string>): Promise<{ stat
 // Keychain slot access
 // ---------------------------------------------------------------------------
 
-/** Full JSON blob of a keychain slot (claudeAiOauth + mcpOAuth + anything else). */
-async function readSlotRaw(service: string): Promise<Record<string, unknown> | null> {
-  try {
-    const raw = await execFileP('security', ['find-generic-password', '-a', keychainAccount(), '-s', service, '-w'], 5000);
-    const parsed = JSON.parse(raw.trim());
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+// Three readers, because "the slot is empty" and "the keychain did not answer"
+// call for opposite actions. Rule: no write ever follows an unreadable read.
+
+/** Full JSON blob of a keychain slot (claudeAiOauth + mcpOAuth + anything else), or why there is none. */
+function readSlot(service: string): Promise<KeychainJsonRead> {
+  return readKeychainJson({ service, account: keychainAccount() });
+}
+
+/** Null only when the slot does not exist; throws KeychainError when it could not be read. For any read a write depends on. */
+async function readSlotStrict(service: string): Promise<Record<string, unknown> | null> {
+  const r = await readSlot(service);
+  if (r.state === 'unreadable') throw new KeychainError('read', r.kind, r.detail);
+  return r.state === 'found' ? r.json : null;
+}
+
+/** Null for both. Only for questions where "don't know" and "nothing there" lead to doing nothing. */
+async function readSlotLenient(service: string): Promise<Record<string, unknown> | null> {
+  const r = await readSlot(service);
+  return r.state === 'found' ? r.json : null;
 }
 
 async function writeSlotRaw(service: string, blob: Record<string, unknown>): Promise<void> {
-  await execFileP('security', [
-    'add-generic-password', '-U',
-    '-a', keychainAccount(),
-    '-s', service,
-    '-w', JSON.stringify(blob),
-  ], 8000);
+  await writeKeychainItem({ service, account: keychainAccount(), value: JSON.stringify(blob) });
 }
 
 async function deleteSlot(service: string): Promise<void> {
   try {
-    await execFileP('security', ['delete-generic-password', '-a', keychainAccount(), '-s', service], 5000);
-  } catch {
-    /* already gone */
+    await deleteKeychainItem({ service, account: keychainAccount() });
+  } catch (err) {
+    console.warn('[agentsflow][accounts] could not delete a stored sign-in', (err as Error)?.message ?? err);
   }
 }
 
@@ -196,13 +195,28 @@ export function mergeOAuthInto(
 }
 
 async function writeOAuthToSlot(service: string, oauth: OAuthCredentials): Promise<void> {
-  const existing = await readSlotRaw(service);
+  // Strict: merging into "nothing" because the read timed out would drop mcpOAuth.
+  const existing = await readSlotStrict(service);
   await writeSlotRaw(service, mergeOAuthInto(existing, oauth));
+}
+
+/**
+ * Whether main holds what we just wrote. `security` already reported success,
+ * so a read-back that gets no answer is not a failure: undoing or abandoning
+ * the write there would leave one account's login under another one's name.
+ */
+async function mainHolds(accessToken: string): Promise<boolean> {
+  const after = await readSlot(MAIN_SERVICE);
+  if (after.state === 'unreadable') {
+    console.warn('[agentsflow][accounts] could not read the signed-in slot back after writing it', { kind: after.kind });
+    return true;
+  }
+  return parseOAuth(after.state === 'found' ? after.json : null)?.accessToken === accessToken;
 }
 
 /** Credentials of a pooled account, straight from its own vault slot. */
 export async function readAccountCreds(account: Account): Promise<OAuthCredentials | null> {
-  return parseOAuth(await readSlotRaw(serviceNameFor(account.configDir)));
+  return parseOAuth(await readSlotLenient(serviceNameFor(account.configDir)));
 }
 
 // ---------------------------------------------------------------------------
@@ -356,11 +370,23 @@ async function refreshFor(account: Account, creds: OAuthCredentials): Promise<OA
   }
 }
 
+/**
+ * Refresh a vault's login and store the result there. The vault is read BEFORE
+ * the refresh: once the old refresh token is spent the new one must be written,
+ * and finding out only then that the slot cannot be read would lose the login.
+ */
+async function refreshVault(account: Account, creds: OAuthCredentials): Promise<OAuthCredentials> {
+  const service = serviceNameFor(account.configDir);
+  const blob = await readSlotStrict(service);
+  const fresh = await refreshFor(account, creds);
+  await writeSlotRaw(service, mergeOAuthInto(blob, fresh));
+  return fresh;
+}
+
 /** Refresh-if-needed, persisting any rotation back into the account's vault. */
 export async function ensureFresh(account: Account, creds: OAuthCredentials): Promise<OAuthCredentials> {
   if (!isExpiring(creds)) return creds;
-  const fresh = await refreshFor(account, creds);
-  await writeOAuthToSlot(serviceNameFor(account.configDir), fresh);
+  const fresh = await refreshVault(account, creds);
   console.log('[agentsflow][accounts] refreshed token', { email: account.email });
   return fresh;
 }
@@ -402,7 +428,10 @@ const freshenDistrustedAt = new Map<string, number>();
  * every case a caller's `activeId` could be wrong about.
  */
 async function holdsMainSlot(account: Account, creds: OAuthCredentials): Promise<boolean> {
-  const mainCreds = parseOAuth(await readSlotRaw(MAIN_SERVICE));
+  const main = await readSlot(MAIN_SERVICE);
+  // Not knowing what the CLI holds is no permission to spend a refresh token.
+  if (main.state === 'unreadable') return true;
+  const mainCreds = parseOAuth(main.state === 'found' ? main.json : null);
   // Token-slot mode: a main slot with no refresh token means no CLI process
   // holds ANY refresh family, so there is nobody to race and the app is the
   // vault's only refresher. (A main copy identical to these creds is still
@@ -484,8 +513,7 @@ export function freshenAccountToken(account: Account, opts: FreshenOptions = {})
 
       if (distrustStoredExpiry) freshenDistrustedAt.set(account.id, Date.now());
       const wasRevoked = revokedById.has(account.id);
-      const fresh = await refreshFor(account, creds);
-      await writeOAuthToSlot(serviceNameFor(account.configDir), fresh);
+      await refreshVault(account, creds);
       freshenFailedAt.delete(account.id);
       console.log('[agentsflow][accounts] freshened a standby token', {
         email: account.email,
@@ -814,32 +842,56 @@ export function evaluateLogin(opts: {
 //     the newer copy, and the reconcile tick would mirror it into the vault —
 //     overwriting the only copy of that account's refresh family. So a tokenised
 //     account is recognised (main holds its token → in-sync, nothing written)
-//     before `newerCreds` is ever consulted, and no path copies a refresh-less
-//     main blob into a vault: sync-back and adoption both need a refresh token.
+//     before the copies are compared, and every comparison goes through
+//     `liveCopy`, where a copy that can refresh beats one that cannot. That also
+//     covers a token still sitting in main after we stopped offering it, so no
+//     path copies a refresh-less blob into a vault.
 //   • Frozen freshen. `holdsMainSlot` answers true for the active account by
 //     identity, so the vault would never be refreshed again — the CLI no longer
 //     does it either — and by night the meters go blind and rotation switches
 //     blind. A refresh-less main slot therefore answers "nobody races the vault"
 //     there, and keep-warm sends the active vault down the standby branch.
 //   • Re-install loop. If the server refuses the token the CLI clears the slot,
-//     and the timer would put the same dead token back every minute. Main found
-//     EMPTY within TOKEN_REINSTALL_WINDOW_MS of our own install is the CLI's
-//     verdict: `token-rejected`, and main.ts stops offering the token (tokenFor →
-//     undefined), so the next tick repairs from the vault exactly as today.
+//     and the timer would put the same dead token back every minute. But a
+//     cleared slot is not proof of a refusal, so main found EMPTY within
+//     TOKEN_REINSTALL_WINDOW_MS of our own install is a question for the server.
+//     `dead` → `token-rejected`, main.ts stops offering the token (tokenFor →
+//     undefined) and the next tick repairs from the vault. Any other answer →
+//     the token goes back, until the slot has been cleared
+//     TOKEN_CLEARED_LIMIT times in a row; then we wait the window out.
+//   • Silence. A keychain that does not answer, or a token that is not loaded
+//     yet, gives `unreadable`: nothing decided, nothing written.
 // The timer only ever installs over a main slot that provably belongs to this
 // account, or over an empty one. Without a token every path is today's.
 
 const TOKEN_REINSTALL_WINDOW_MS = 10 * 60 * 1000;
+/** Consecutive clearings after which re-installing pauses for the rest of the window. */
+const TOKEN_CLEARED_LIMIT = 3;
 const TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 
 let tokenSource: (accountId: string) => string | undefined = () => undefined;
+let verifyToken: TokenVerifier = async () => 'unknown';
+let isTokenPending: (accountId: string) => boolean = () => false;
 /** When we last wrote each account's token into the main slot. */
 const tokenInstalledAt = new Map<string, number>();
+/** How often in a row main was found cleared right after an install, per account. */
+const tokenClearedStreak = new Map<string, number>();
 
-/** Injected once by main (llt.tokenFor). Default: () => undefined ⇒ every path behaves exactly as today. */
-export function configureTokenSource(fn: (accountId: string) => string | undefined): void {
+export type TokenVerifier = (accountId: string, token: string) => Promise<TokenVerdict>;
+export interface TokenSourceOptions {
+  /** Asks Anthropic's server about a token. Default: 'unknown', which never condemns one. */
+  verify?: TokenVerifier;
+  /** The account has a token, but the keychain has not handed it over yet. */
+  isPending?: (accountId: string) => boolean;
+}
+
+/** Injected once by main (llt.tokenFor). Default: () => undefined ⇒ no account has a token. */
+export function configureTokenSource(fn: (accountId: string) => string | undefined, opts: TokenSourceOptions = {}): void {
   tokenSource = fn;
+  verifyToken = opts.verify ?? (async () => 'unknown');
+  isTokenPending = opts.isPending ?? (() => false);
   tokenInstalledAt.clear();
+  tokenClearedStreak.clear();
 }
 
 /** Pure. The blob the CLI reads for a tokenised account. No refreshToken, no refreshTokenExpiresAt. */
@@ -893,22 +945,30 @@ async function doSwitch(targetId: string, deps: SwitchDeps): Promise<Account> {
   if (!target) throw new Error('account not found');
 
   const token = tokenSource(target.id);
+  // Its token exists but is not loaded yet; switching on the stored login now
+  // would put the account on the credentials the token is there to replace.
+  if (!token && isTokenPending(target.id)) {
+    throw new KeychainError('read', 'error', `${target.email}'s one-year token is not loaded yet`);
+  }
 
   // Switching to the account already in the main slot is a reconcile, not a
   // switch: its vault copy may well be the older of the two, and installing that
   // over the CLI's live token would break the very session doing the asking.
   // With a token that is not in main yet (a token just generated for the active
   // account) it IS a switch — the one that installs the token.
+  // Every read below that a write depends on is strict: a keychain that does not
+  // answer fails the switch as transient, with nothing written.
   if (isCurrentMembership(target) &&
-      (!token || parseOAuth(await readSlotRaw(MAIN_SERVICE))?.accessToken === token)) {
+      (!token || parseOAuth(await readSlotStrict(MAIN_SERVICE))?.accessToken === token)) {
     const result = await reconcileActive(target, deps.accounts);
+    if (result.outcome === 'unreadable') throw new KeychainError('read', 'error', result.error);
     if (!['in-sync', 'adopted-main', 'repaired-main', 'installed-token'].includes(result.outcome)) throw new Error('Could not verify the current Claude membership. Check its sign-in before switching.');
     deps.onSwitched(target);
     return target;
   }
 
   const targetService = serviceNameFor(target.configDir);
-  let targetCreds = parseOAuth(await readSlotRaw(targetService));
+  let targetCreds = parseOAuth(await readSlotStrict(targetService));
   // A token switches without the stored login — that only feeds the meters.
   if (!targetCreds && !token) {
     throw new Error(`${target.email} is not signed in any more — remove it and add it again.`);
@@ -921,13 +981,15 @@ async function doSwitch(targetId: string, deps: SwitchDeps): Promise<Account> {
   //    out, which would turn one broken account into two. A token blob in main
   //    is never synced back: it has no refresh family to preserve, and copying
   //    it would overwrite the outgoing vault's only one (see Token-slot mode).
-  const mainBlob = await readSlotRaw(MAIN_SERVICE);
+  const mainBlob = await readSlotStrict(MAIN_SERVICE);
   const mainCreds = parseOAuth(mainBlob);
   const outgoing = deps.accounts.find((a) => isCurrentMembership(a));
   if (mainCreds?.refreshToken && outgoing && (outgoing.id !== target.id || token)) {
     const outgoingService = serviceNameFor(outgoing.configDir);
-    const outgoingVault = parseOAuth(await readSlotRaw(outgoingService));
-    if (newerCreds(mainCreds, outgoingVault) === 'main') {
+    const outgoingVault = parseOAuth(await readSlotStrict(outgoingService));
+    // A retry after a cut-off write finds the target's own login here, under the
+    // outgoing account's name. That is not the outgoing account's to keep.
+    if (liveCopy(mainCreds, outgoingVault) === 'main' && !(await vaultOwnerOf(mainCreds, outgoing, deps.accounts))) {
       await writeOAuthToSlot(outgoingService, mainCreds);
     }
   }
@@ -942,18 +1004,28 @@ async function doSwitch(targetId: string, deps: SwitchDeps): Promise<Account> {
 
   // 4. Write — merging, so MCP server tokens in the same blob survive.
   const installed = token ? tokenCredsFor(target, token, targetCreds) : targetCreds!;
-  await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(mainBlob, installed));
+  try {
+    await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(mainBlob, installed));
+  } catch (err) {
+    // A write cut off by the timeout may have landed all the same. Then main is
+    // the target's already, and giving up would leave it under the old name.
+    const after = await readSlot(MAIN_SERVICE);
+    if (after.state !== 'found' || parseOAuth(after.json)?.accessToken !== installed.accessToken) throw err;
+    console.warn('[agentsflow][accounts] the switch write reported a failure but landed, carrying on', { to: target.email });
+  }
 
   // 5. Verify the slot really holds what we intended before committing.
-  const readback = parseOAuth(await readSlotRaw(MAIN_SERVICE));
-  if (!readback || readback.accessToken !== installed.accessToken) {
+  if (!(await mainHolds(installed.accessToken))) {
     if (mainBlob) await writeSlotRaw(MAIN_SERVICE, mainBlob); // put it back
     throw new Error('keychain write could not be verified — nothing was changed');
   }
 
   // 6. Swap the recorded identity so the CLI agrees about who is signed in.
   await patchMainConfigIdentity(target.configDir);
-  if (token) tokenInstalledAt.set(target.id, Date.now());
+  if (token) {
+    tokenInstalledAt.set(target.id, Date.now());
+    tokenClearedStreak.delete(target.id);
+  }
 
   console.log('[agentsflow][accounts] switched', {
     to: target.email,
@@ -1017,6 +1089,21 @@ export function newerCreds(
   return (vault.expiresAt ?? 0) > (main.expiresAt ?? 0) ? 'vault' : 'main';
 }
 
+/**
+ * Which copy is worth keeping. `newerCreds` alone is fooled by a long-lived
+ * token, whose expiry a year out beats any login. A copy that can refresh
+ * always beats one that cannot; two that can: newerCreds; none can: 'neither'.
+ */
+export function liveCopy(
+  main: OAuthCredentials | null,
+  vault: OAuthCredentials | null,
+): 'main' | 'vault' | 'neither' {
+  if (main?.refreshToken && vault?.refreshToken) return newerCreds(main, vault);
+  if (main?.refreshToken) return 'main';
+  if (vault?.refreshToken) return 'vault';
+  return 'neither';
+}
+
 export type ReconcileResult =
   /**
    * The two copies already agree — the overwhelmingly common case, and free.
@@ -1031,8 +1118,8 @@ export type ReconcileResult =
   /** Main now holds the account's long-lived token (written from the timer). */
   | { outcome: 'installed-token' }
   /**
-   * Main found EMPTY within TOKEN_REINSTALL_WINDOW_MS of our install — the CLI
-   * cleared the token it was refused. The caller must mark the token rejected.
+   * Main found EMPTY within TOKEN_REINSTALL_WINDOW_MS of our install, and the
+   * server confirmed it refuses the token. The caller must mark it rejected.
    */
   | { outcome: 'token-rejected'; error: string }
   /** Main is stale or wiped AND the vault copy is dead too — only a sign-in fixes this. */
@@ -1041,8 +1128,10 @@ export type ReconcileResult =
   | { outcome: 'foreign'; ownerAccountId?: string }
   /** Neither copy has credentials left — only a real sign-in fixes this. */
   | { outcome: 'signed-out'; error: string }
-  /** We knew what to do and could not do it (keychain refused the write). */
-  | { outcome: 'failed'; error: string };
+  /** We knew what to do and could not do it (keychain refused the write, or something keeps clearing the slot). */
+  | { outcome: 'failed'; error: string }
+  /** The keychain did not answer, or a token is not loaded yet. Nothing was decided and nothing written. */
+  | { outcome: 'unreadable'; error: string };
 
 /**
  * Bring the active account's two copies back into agreement, repairing the main
@@ -1063,26 +1152,89 @@ export function reconcileActive(account: Account, pool: Account[] = [], getLogin
   return run;
 }
 
+/**
+ * The other pooled account whose vault holds exactly these credentials, if any.
+ *
+ * Asked before main is mirrored into a vault, because ~/.claude.json alone can
+ * misname main: a switch writes the slot first and the name second, and a write
+ * that landed without anyone hearing of it stops in between. The install came
+ * out of the target's vault, so that vault still has the same copy. Reads the
+ * keychain rather than remembering the switch, so it survives a restart.
+ *
+ * Throws KeychainError when a vault gives no answer. A corrupt vault is passed
+ * over: nothing was ever installed from it, and it must not block every switch.
+ */
+async function vaultOwnerOf(creds: OAuthCredentials, self: Account, pool: Account[]): Promise<Account | null> {
+  for (const other of pool) {
+    if (other.id === self.id) continue;
+    const vault = await readSlot(serviceNameFor(other.configDir));
+    if (vault.state === 'unreadable' && vault.kind !== 'corrupt') throw new KeychainError('read', vault.kind, vault.detail);
+    if (vault.state === 'found' && sameCreds(parseOAuth(vault.json), creds)) return other;
+  }
+  return null;
+}
+
+/**
+ * Mirror main into the account's vault, unless main turns out to be another
+ * account's login. Then that switch is finished here, name included, and the
+ * result to report is returned. Null means the vault now has main's copy.
+ */
+async function adoptMain(account: Account, pool: Account[], mainCreds: OAuthCredentials): Promise<ReconcileResult | null> {
+  let owner: Account | null;
+  try {
+    owner = await vaultOwnerOf(mainCreds, account, pool);
+  } catch (err) {
+    return { outcome: 'unreadable', error: `Could not check whose login is in the signed-in slot: ${(err as Error).message}` };
+  }
+  if (owner) {
+    await patchMainConfigIdentity(owner.configDir);
+    console.warn('[agentsflow][accounts] the signed-in slot holds another account\'s login, finished that switch', { to: owner.email, from: account.email });
+    return { outcome: 'foreign', ownerAccountId: owner.id };
+  }
+  await writeOAuthToSlot(serviceNameFor(account.configDir), mainCreds);
+  return null;
+}
+
 async function doReconcile(account: Account, pool: Account[], getLoginIdentity: () => ClaudeMembership): Promise<ReconcileResult> {
   const vaultService = serviceNameFor(account.configDir);
-  const mainBlob = await readSlotRaw(MAIN_SERVICE);
+  const main = await readSlot(MAIN_SERVICE);
+  const vault = await readSlot(vaultService);
+  for (const [name, slot] of [['signed-in slot', main], ['stored sign-in', vault]] as const) {
+    if (slot.state === 'unreadable') {
+      return { outcome: 'unreadable', error: `The keychain did not answer for the ${name} (${slot.kind}: ${slot.detail}).` };
+    }
+  }
+  const mainBlob = main.state === 'found' ? main.json : null;
   const mainCreds = parseOAuth(mainBlob);
-  const vaultCreds = parseOAuth(await readSlotRaw(vaultService));
+  const vaultCreds = parseOAuth(vault.state === 'found' ? vault.json : null);
 
   const token = tokenSource(account.id);
   if (token) return reconcileToken(account, pool, getLoginIdentity, token, mainBlob, mainCreds, vaultCreds);
+  if (isTokenPending(account.id)) {
+    return { outcome: 'unreadable', error: `${account.email}'s one-year token is not loaded from the keychain yet.` };
+  }
 
-  const source = newerCreds(mainCreds, vaultCreds);
   // Tested before the agreement check below: two empty slots technically agree,
   // and calling that "in sync" would report an account with no credentials
   // anywhere as perfectly healthy — the one state that does need the user.
-  if (source === 'neither') {
+  if (!mainCreds && !vaultCreds) {
     return {
       outcome: 'signed-out',
       error: `${account.email} has no stored credentials any more. Remove it and add it again.`,
     };
   }
   if (sameCreds(mainCreds, vaultCreds)) return { outcome: 'in-sync' };
+
+  const source = liveCopy(mainCreds, vaultCreds);
+  if (source === 'neither') {
+    // Only token copies are left. One in main may still be running chats, and
+    // there is nothing better to put there or to save from it.
+    if (mainCreds) return { outcome: 'in-sync' };
+    return {
+      outcome: 'signed-out',
+      error: `${account.email}'s stored sign-in is gone (only a copy of an old token is left). Generate its token again, or remove the account and add it again.`,
+    };
+  }
 
   // Only past this point do we write anything, and a write to the wrong account
   // is worse than the divergence we came to fix — so this is where (and only
@@ -1095,10 +1247,11 @@ async function doReconcile(account: Account, pool: Account[], getLoginIdentity: 
   }
 
   switch (source) {
-    case 'main':
+    case 'main': {
       // The CLI refreshed while it was active — adopt that into the vault so a
       // later switch back to this account does not install a spent token.
-      await writeOAuthToSlot(vaultService, mainCreds!);
+      const notOurs = await adoptMain(account, pool, mainCreds!);
+      if (notOurs) return notOurs;
       // Newer credentials in the main slot are a working login — for an account
       // we had given up on, that is the user having run /login again.
       if (revokedById.has(account.id)) {
@@ -1106,6 +1259,7 @@ async function doReconcile(account: Account, pool: Account[], getLoginIdentity: 
         console.log('[agentsflow][accounts] account is signed in again', { email: account.email });
       }
       return { outcome: 'adopted-main' };
+    }
 
     case 'vault': {
       // Main is stranded (stale, or cleared by the CLI after a rejected
@@ -1121,6 +1275,8 @@ async function doReconcile(account: Account, pool: Account[], getLoginIdentity: 
         // refresh on first use — it just failed doing exactly that.
         creds = await ensureFresh(account, creds);
       } catch (err) {
+        // The vault stopped answering: these creds may be spent, so write nothing.
+        if (err instanceof KeychainError) throw err;
         console.warn('[agentsflow][accounts] could not pre-refresh during repair', {
           email: account.email,
           error: (err as Error)?.message ?? String(err),
@@ -1130,8 +1286,7 @@ async function doReconcile(account: Account, pool: Account[], getLoginIdentity: 
         }
       }
       await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(mainBlob, creds));
-      const readback = parseOAuth(await readSlotRaw(MAIN_SERVICE));
-      if (!readback || readback.accessToken !== creds.accessToken) {
+      if (!(await mainHolds(creds.accessToken))) {
         return { outcome: 'failed', error: 'The keychain would not accept the restored credentials.' };
       }
       await patchMainConfigIdentity(account.configDir);
@@ -1145,7 +1300,7 @@ async function doReconcile(account: Account, pool: Account[], getLoginIdentity: 
  * doReconcile for an account with a long-lived token. The literal rule order is
  * the design (see "Token-slot mode"): recognise the token before anything can
  * compare expiries, never install over a login we cannot prove is this
- * account's, and read an emptied slot right after an install as a refusal.
+ * account's, and ask the server why a slot was emptied right after an install.
  */
 async function reconcileToken(
   account: Account,
@@ -1157,7 +1312,10 @@ async function reconcileToken(
   vaultCreds: OAuthCredentials | null,
 ): Promise<ReconcileResult> {
   // 1. Already running on it — read-only, as the happy path must be.
-  if (mainCreds?.accessToken === token) return { outcome: 'in-sync', onToken: true };
+  if (mainCreds?.accessToken === token) {
+    tokenClearedStreak.delete(account.id);
+    return { outcome: 'in-sync', onToken: true };
+  }
 
   // 2. Another pooled account's token.
   if (mainCreds) {
@@ -1172,32 +1330,64 @@ async function reconcileToken(
     return { outcome: 'foreign', ownerAccountId: owner?.id };
   }
 
-  // 4. Emptied right after our install: the CLI threw the token out.
+  // 4. Emptied right after our install. The CLI clears a token the server
+  //    refused, but other things empty the slot too, so ask the server.
   const installedAt = tokenInstalledAt.get(account.id);
   if (!mainCreds && installedAt !== undefined && Date.now() - installedAt < TOKEN_REINSTALL_WINDOW_MS) {
-    tokenInstalledAt.delete(account.id);
+    let verdict: TokenVerdict = 'unknown';
+    try { verdict = await verifyToken(account.id, token); } catch { /* no answer is no verdict */ }
+
+    // Asking takes seconds. If a login landed or the token was replaced
+    // meanwhile, what we read before is no longer what we would write over.
+    // (An unreadable slot starts over too, and ends as `unreadable`.)
+    const now = await readSlot(MAIN_SERVICE);
+    const nowBlob = now.state === 'found' ? now.json : null;
+    if (now.state === 'unreadable' || parseOAuth(nowBlob) || tokenSource(account.id) !== token) {
+      return doReconcile(account, pool, getLoginIdentity);
+    }
+    mainBlob = nowBlob;
+
+    if (verdict === 'dead') {
+      tokenInstalledAt.delete(account.id);
+      tokenClearedStreak.delete(account.id);
+      console.warn('[agentsflow][accounts] the server refused the one-year token', {
+        email: account.email,
+        outcome: 'token-rejected',
+      });
+      return {
+        outcome: 'token-rejected',
+        error: `Anthropic's server refused ${account.email}'s one-year token (checked twice). Generate the token again.`,
+      };
+    }
+
+    const streak = (tokenClearedStreak.get(account.id) ?? 0) + 1;
+    tokenClearedStreak.set(account.id, streak);
     console.warn('[agentsflow][accounts] the signed-in slot was cleared right after its token was installed', {
       email: account.email,
-      outcome: 'token-rejected',
+      verdict,
+      streak,
     });
-    return {
-      outcome: 'token-rejected',
-      error: `Claude Code refused ${account.email}'s one-year token and cleared it — chats are back on the stored sign-in. Generate the token again.`,
-    };
+    if (streak >= TOKEN_CLEARED_LIMIT) {
+      // The install time stays, so the next attempt comes when the window ends.
+      return {
+        outcome: 'failed',
+        error: `Something keeps clearing the signed-in slot right after ${account.email}'s token is put there. The token still works; trying again in 10 minutes.`,
+      };
+    }
   }
 
-  // 5. Main is this account's refreshing login: if it is the newer copy, its
-  //    refresh family is the live one — preserve it before the token replaces it.
+  // 5. Main is this account's refreshing login: if it is the live copy,
+  //    preserve its refresh family before the token replaces it.
   let meterCreds = vaultCreds;
-  if (mainCreds?.refreshToken && newerCreds(mainCreds, vaultCreds) === 'main') {
-    await writeOAuthToSlot(serviceNameFor(account.configDir), mainCreds);
+  if (mainCreds && liveCopy(mainCreds, vaultCreds) === 'main') {
+    const notOurs = await adoptMain(account, pool, mainCreds);
+    if (notOurs) return notOurs;
     meterCreds = mainCreds;
   }
 
   // 6. Install, verify, and say who is signed in.
   await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(mainBlob, tokenCredsFor(account, token, meterCreds)));
-  const readback = parseOAuth(await readSlotRaw(MAIN_SERVICE));
-  if (!readback || readback.accessToken !== token) {
+  if (!(await mainHolds(token))) {
     return { outcome: 'failed', error: 'The keychain would not accept the one-year token.' };
   }
   await patchMainConfigIdentity(account.configDir);
@@ -1262,7 +1452,7 @@ export function stopCredentialSync(): void {
 
 /** Restore the pre-switch snapshot. The escape hatch if a switch goes wrong. */
 export async function restoreBackup(): Promise<boolean> {
-  const backup = await readSlotRaw(BACKUP_SERVICE);
+  const backup = await readSlotStrict(BACKUP_SERVICE);
   if (!backup || !parseOAuth(backup)) return false;
   await writeSlotRaw(MAIN_SERVICE, backup);
   console.log('[agentsflow][accounts] restored pre-switch credentials from backup');
@@ -1288,11 +1478,14 @@ let keepWarmTimer: NodeJS.Timeout | null = null;
  */
 const ACTIVE_RENEWAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-async function keepActiveWarm(account: Account): Promise<void> {
-  const result = await reconcileActive(account);
-  if (result.outcome === 'foreign' || result.outcome === 'signed-out') return;
+async function keepActiveWarm(account: Account, pool: Account[]): Promise<void> {
+  const result = await reconcileActive(account, pool);
+  if (result.outcome === 'foreign' || result.outcome === 'signed-out' || result.outcome === 'unreadable') return;
 
-  const creds = parseOAuth(await readSlotRaw(MAIN_SERVICE));
+  // Read before the refresh and merged into after it: once the old refresh token
+  // is spent, no unanswered read may stand between us and storing the new one.
+  const mainBlob = await readSlotStrict(MAIN_SERVICE);
+  const creds = parseOAuth(mainBlob);
   if (!creds?.refreshTokenExpiresAt) return;
   if (creds.refreshTokenExpiresAt - Date.now() > ACTIVE_RENEWAL_WINDOW_MS) return;
   // An access token that is still live means the CLI is using this account and
@@ -1303,9 +1496,8 @@ async function keepActiveWarm(account: Account): Promise<void> {
   // Requiring an idle account keeps that staleness from causing daily churn.)
   if (!creds.expiresAt || creds.expiresAt > Date.now()) return;
 
-  const fresh = await refreshFor(account, creds);
-  await writeOAuthToSlot(serviceNameFor(account.configDir), fresh);
-  await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(await readSlotRaw(MAIN_SERVICE), fresh));
+  const fresh = await refreshVault(account, creds);
+  await writeSlotRaw(MAIN_SERVICE, mergeOAuthInto(mainBlob, fresh));
   console.log('[agentsflow][accounts] renewed the active refresh token', { email: account.email });
 }
 
@@ -1317,11 +1509,17 @@ async function keepActiveWarm(account: Account): Promise<void> {
 export async function keepWarm(accounts: Account[], activeId?: string | null): Promise<void> {
   for (const account of accounts) {
     try {
+      const main = await readSlot(MAIN_SERVICE);
+      if (main.state === 'unreadable') {
+        // Whether the CLI holds this login is unknown, so leave it for the next sweep.
+        console.warn('[agentsflow][accounts] keep-warm skipped, the signed-in slot is unreadable', { email: account.email, kind: main.kind });
+        continue;
+      }
       // The active account is mirrored, not rotated — unless main holds a token,
       // in which case no CLI refreshes its vault any more and it is kept warm
       // like a standby one (holdsMainSlot lets it through; see Token-slot mode).
-      if (activeId && account.id === activeId && !isTokenBlob(parseOAuth(await readSlotRaw(MAIN_SERVICE)))) {
-        await keepActiveWarm(account);
+      if (activeId && account.id === activeId && !isTokenBlob(parseOAuth(main.state === 'found' ? main.json : null))) {
+        await keepActiveWarm(account, accounts);
         continue;
       }
       const creds = await readAccountCreds(account);
@@ -1333,8 +1531,7 @@ export async function keepWarm(accounts: Account[], activeId?: string | null): P
       // Deliberately refresh well before expiry so an account that is never
       // switched to still exercises (and therefore extends) its refresh token.
       // Safe here precisely because nothing else holds a copy of these.
-      const fresh = await refreshFor(account, creds);
-      await writeOAuthToSlot(serviceNameFor(account.configDir), fresh);
+      await refreshVault(account, creds);
       console.log('[agentsflow][accounts] kept warm', { email: account.email });
     } catch (err) {
       console.warn('[agentsflow][accounts] keep-warm failed', {

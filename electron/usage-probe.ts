@@ -136,6 +136,11 @@ export function __setProbeClockForTests(fn: (() => number) | null): void {
   clock = fn ?? Date.now;
 }
 
+/** One uncached probe, raw answer. For token-guard.ts, which judges the token itself. */
+export function tokenProbeRequest(token: string): Promise<{ status: number; headers: HeaderBag }> {
+  return http(token);
+}
+
 export function getUsageFromTokenProbe(accountId: string, token: string, force = false, plan?: string): Promise<UsageResult> {
   const now = clock();
   const hit = cache.get(accountId);

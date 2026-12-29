@@ -309,8 +309,15 @@ export async function runOnce(
       setStatus(deps, { lastEvent: `Switched to ${target.label || target.orgName || target.email} — ${decision.reason}`, disabledReason: null });
       return { switched: true, account: target, reason: decision.reason };
     } catch (err) {
-      consecutiveFailures += 1;
       const error = (err as Error)?.message ?? String(err);
+      // A keychain that did not answer says nothing about the account, so it is
+      // no strike: three busy minutes must not switch rotation off for the night.
+      if ((err as { transient?: unknown } | null)?.transient === true) {
+        console.warn('[agentsflow][rotation] auto-switch postponed', { to: target.email, error });
+        setStatus(deps, { lastEvent: `Auto-switch postponed (${error}) - will retry` });
+        return { switched: false, reason: `auto-switch postponed: ${error}` };
+      }
+      consecutiveFailures += 1;
       console.error('[agentsflow][rotation] auto-switch failed', { to: target.email, error, consecutiveFailures });
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         setStatus(deps, {
