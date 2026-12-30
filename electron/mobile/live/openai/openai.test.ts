@@ -74,8 +74,8 @@ test('create sends exactly the documented request, once', async () => {
   assert.deepEqual(calls[0].init.headers, { Authorization: `Bearer ${KEY}`, 'Content-Type': 'application/json' });
   assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
     session: {
-      model: 'gpt-live-1.2', instructions: 'be LISA', audio: { output: { voice: 'marin' } }, speech_eagerness: 'medium',
-      delegation: { type: 'client', acknowledgement_delay_ms: 0 },
+      model: 'gpt-live-1.2', instructions: 'be LISA', audio: { output: { voice: 'marin' } }, speech_eagerness: 'low',
+      delegation: { type: 'client', acknowledgement_delay_ms: 800 },
       input: [
         { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hej' }] },
         { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'cześć' }] },
@@ -365,7 +365,7 @@ test('instructions and greeting follow the language', () => {
   assert.match(pl.instructions, /Speak Polish by default/);
   for (const heading of ['Backchannel policy:', 'Interruption policy:', 'Delegation policy:']) assert.ok(pl.instructions.includes(heading));
   assert.match(pl.greeting!, /in Polish .*Cześć, słucham/);
-  assert.deepEqual([pl.voice, pl.speechEagerness, pl.acknowledgementDelayMs, pl.standby], ['cedar', 'medium', 0, { idleTimeoutS: 30, vadThreshold: 0.5 }]);
+  assert.deepEqual([pl.voice, pl.speechEagerness, pl.acknowledgementDelayMs, pl.standby], ['cedar', 'low', 800, { idleTimeoutS: 30, vadThreshold: 0.5 }]);
   const en = buildSessionConfig({ language: 'en', voice: 'marin', standby: false });
   assert.match(en.greeting!, /in English/);
   assert.match(en.instructions, /Speak English by default/);

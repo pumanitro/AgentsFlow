@@ -10,12 +10,15 @@ import type { LiveVoiceDeps, LiveVoiceManager } from '../contracts';
 import { buildSessionConfig } from '../openai';
 import { createBrainPool } from './brains';
 import { createDailyBudget, createMeter } from './budget';
+import { CARRY_MS, type Carry } from './carry';
 import { createProviderLink, liveCodeOf, type ProviderLink } from './provider';
-import { LiveSession, type TurnRecord } from './session';
+import { LiveSession, outcomeLine, type TurnRecord } from './session';
 import { message, settledWithin } from './timing';
 
 const FORCED_WAIT_MS = 3_000;
 const STOP_WAIT_MS = 6_000;
+/** The `source` a phone sends when it only replaces a voice link that dropped. */
+const RECONNECT = 'reconnect';
 
 const unavailable = (error: string): HttpError => new HttpError(503, 'unavailable', error);
 const noSession = (): HttpError => new HttpError(404, 'not_found', 'no such live session');
@@ -29,6 +32,7 @@ export function createLiveVoiceManager(d: LiveVoiceDeps, parts: { buildSessionCo
   const budget = createDailyBudget({ file: path.join(d.userDataDir, 'mobile-live-usage.json'), limitUsd: settings.dailyBudgetUsd, now, log });
   const brains = createBrainPool({ createBrain: d.createBrain, lingerMs: settings.brainIdleExitMs, log });
   const turnLog = path.join(d.userDataDir, 'mobile-live-log.jsonl');
+  const carried = new Map<string, Carry>();                              // per phone and peer: what the last session left
   let stopped = false;
 
   const writeTurn = ({ request, answer, ...timing }: TurnRecord): void => {
@@ -88,12 +92,17 @@ export function createLiveVoiceManager(d: LiveVoiceDeps, parts: { buildSessionCo
       for (const s of starting) if (s.deviceId === deviceId) s.cut ??= 'replaced';
       for (const s of [...sessions.values()]) if (s.deviceId === deviceId) void s.close('replaced');
 
+      const carryKey = JSON.stringify([deviceId, peer.id]);
+      const kept = carried.get(carryKey);
+      const before = kept && now() - kept.at < CARRY_MS ? kept : null;
+      const reconnect = req.source === RECONNECT && !!before;
+
       const mine = { deviceId, cut: null as string | null };
       starting.add(mine);
       const from = now();
       let made: { providerSessionId: string; answerSdp: string };
       try {
-        const cfg = parts.buildSessionConfig({ language: req.language ?? 'auto', voice: settings.voice, standby: settings.standby });
+        const cfg = parts.buildSessionConfig({ language: req.language ?? 'auto', voice: settings.voice, standby: settings.standby, history: before?.history, reconnect });
         made = await d.frontend.create(req.sdp, cfg);
       } catch (e) {
         const code = mine.cut ? `live:closed:${mine.cut}` : liveCodeOf(e);
@@ -120,17 +129,21 @@ export function createLiveVoiceManager(d: LiveVoiceDeps, parts: { buildSessionCo
       }
 
       session = new LiveSession({
-        id, deviceId, peerId: peer.id, startedAt, deps: d, lease: brains.lease(peer), link, meter, onTurn: writeTurn, onGone: () => sessions.delete(id),
+        id, deviceId, peerId: peer.id, startedAt, deps: d, lease: brains.lease(peer), link, meter, onTurn: writeTurn, before, reconnect,
+        onGone: (left) => { carried.set(carryKey, left); }, onClosed: () => sessions.delete(id),
       });
       sessions.set(id, session);
       session.start();
-      log('live.create', { deviceId, sessionId: id, ok: true, source: req.source, ms: startedAt - from });
+      log('live.create', { deviceId, sessionId: id, ok: true, source: req.source, continues: !!before, ms: startedAt - from });
       return { id, sdp: made.answerSdp, provider: d.frontend.id, dataChannelLabel: 'oai-events' };
     },
 
     async close(deviceId, sessionId, reason) {
       const s = find(deviceId, sessionId);
-      if (!s) throw noSession();
+      if (!s) {
+        log('live.close.late', { deviceId, sessionId, reason });   // the phone's reason still tells why a call broke
+        throw noSession();
+      }
       return { ok: true, ...await s.close(reason) };
     },
 
@@ -143,7 +156,10 @@ export function createLiveVoiceManager(d: LiveVoiceDeps, parts: { buildSessionCo
     status: (deviceId, sessionId) => find(deviceId, sessionId)?.status() ?? null,
     closeDevice: (deviceId, reason) => cutAll(reason, FORCED_WAIT_MS, deviceId),
     closeAll: (reason) => cutAll(reason, FORCED_WAIT_MS),
-    onOutcome(item) { for (const s of sessions.values()) s.onOutcome(item); },
+    onOutcome(item) {
+      for (const s of sessions.values()) s.onOutcome(item);
+      for (const c of carried.values()) for (const t of c.tasks) if (t.conversationId === item.conversationId) t.outcome ??= outcomeLine(item);
+    },
 
     async stop() {
       stopped = true;

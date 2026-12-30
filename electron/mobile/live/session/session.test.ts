@@ -165,11 +165,13 @@ test('delegation: waits for the words to settle, asks with the slice, speaks the
   assert.equal(s.brain.turns[1].text, '[voice turn 2]\nUser said (speech-to-text, may contain errors): "a jutro"');
 });
 
-test('settling is capped at twice settleMs while the user keeps talking', async () => {
+test('Claude is not asked while the user is still talking, but after 15 s in any case', async () => {
   const r = rig();
   const s = await r.start();
   s.call.delegate('d1');
-  for (let i = 0; i < 6; i++) { assert.equal(s.brain.turns.length, 0); s.call.user('x'); await advance(100); }
+  for (let i = 0; i < 74; i++) { s.call.user('x '); await advance(200); }
+  assert.equal(s.brain.turns.length, 0);
+  for (let i = 0; i < 3; i++) { s.call.user('x '); await advance(200); }
   assert.equal(s.brain.turns.length, 1);
 });
 
@@ -243,16 +245,18 @@ test('a brain that did not warm up does not end the session', async () => {
   assert.ok(r.logs.some((l) => l.msg === 'live.warm' && l.data?.ok === false));
 });
 
-test('a newer delegation interrupts: old turn silenced and cancelled, its hand-over dropped, new one asked', async () => {
+test('"stop" interrupts: old turn silenced and cancelled, its hand-over dropped, new one asked', async () => {
   const r = rig();
   const s = await r.start();
   s.call.user('policz pliki');
   s.call.delegate('d1');
   await advance(300);
   const [old] = s.brain.turns;
+  await advance(1_000);
   old.say('Zaczynam.');
   s.call.user('stop, ile jest zdjęć');
   s.call.delegate('d2');
+  await advance(300);
   assert.equal(old.cancelled, 1);
   old.say('Spóźnione zdanie.<task:x:y>');
   old.finish();
@@ -261,6 +265,7 @@ test('a newer delegation interrupts: old turn silenced and cancelled, its hand-o
   assert.match(s.brain.turns[1].text, /^\[voice turn 2\]\nThe user interrupted your previous answer; it was cut off\.\nUser said .*"stop, ile jest zdjęć"$/);
   s.brain.turns[1].say('Sto.');
   s.brain.turns[1].finish();
+  await advance(1_000);
   assert.deepEqual(s.call.said(), ['say:d1:Zaczynam.', 'say:d2:Sto.']);
   assert.equal(r.spawned.length, 0);
   assert.equal(s.brain.stops, 0);
@@ -288,7 +293,7 @@ test('an interrupted turn that will not stop: after 2 s its process is stopped a
   await advance(300);
   s.call.user('inaczej');
   s.call.delegate('d2');
-  await advance(1_900);
+  await advance(2_200);
   assert.deepEqual([s.brain.turns.length, s.brain.stops, r.brains.length], [1, 0, 1]);
   await advance(150);
   assert.equal(s.brain.stops, 1);
@@ -310,6 +315,179 @@ test('while the socket is down nothing is sent; afterwards everything goes out i
   s.call.attached = true;
   await advance(300);
   assert.deepEqual(s.call.commands, ['say:d1:Raz.', 'say:d1:Dwa.']);
+});
+
+// ---- the user talks on while Claude is busy ----
+
+/** A session whose first request is being worked on: Claude has said a word and runs a tool. */
+async function busy() {
+  const r = rig();
+  const s = await r.start();
+  s.call.user('sprawdź listę');
+  s.call.delegate('d1');
+  await advance(300);
+  s.brain.turns[0].say('Już szukam.');
+  s.brain.turns[0].tool('Bash: grep');
+  return { r, s, first: s.brain.turns[0] };
+}
+
+test('talking on does not stop a running lookup: it is finished and spoken, then the new words are asked', async () => {
+  const { r, s, first } = await busy();
+  s.call.user('a ja będę dyktował, mam kartę');
+  s.call.delegate('d2');
+  await advance(5_000);
+  assert.equal(first.cancelled, 0);
+  assert.equal(s.brain.turns.length, 1, 'one request at a time');
+  assert.match(s.call.notes().at(-1)!, /^note:d2:.*answer comes first/);
+  s.call.user(' i kabel');                                  // still dictating: goes into the waiting request
+  first.say('Brakuje worka.');
+  first.finish();
+  await advance(50);
+  assert.equal(s.brain.turns[1].text, '[voice turn 2]\nUser said (speech-to-text, may contain errors): "a ja będę dyktował, mam kartę i kabel"');
+  s.brain.turns[1].say('Zapisane.');
+  s.brain.turns[1].finish();
+  await advance(1_200);
+  assert.deepEqual(s.call.said(), ['say:d1:Już szukam.', 'say:d1:Brakuje worka.', 'say:d2:Zapisane.']);
+  assert.deepEqual(r.turnLog().map((l) => l.outcome), ['done', 'done']);
+  assert.equal(r.manager.status('phone', s.id)?.state, 'ready');
+});
+
+test('several remarks while Claude is busy become one request', async () => {
+  const { s, first } = await busy();
+  for (const [i, text] of ['mam kartę ', 'mam kabel ', 'mam wiatraki'].entries()) { s.call.user(text); s.call.delegate(`x${i}`); await advance(1_000); }
+  first.finish('');
+  await advance(50);
+  assert.equal(s.brain.turns.length, 2);
+  assert.match(s.brain.turns[1].text, /"mam kartę mam kabel mam wiatraki"$/);
+});
+
+test('the running request ends just after the next one was heard: no waiting', async () => {
+  const { s, first } = await busy();
+  s.call.user('i jeszcze kabel');
+  s.call.delegate('d2');
+  await advance(350);
+  first.finish('');
+  await advance(50);
+  assert.equal(s.brain.turns.length, 2);
+});
+
+test('"aha, dobra" while Claude is busy is not a request', async () => {
+  const { r, s, first } = await busy();
+  s.call.user('Aha, dobra.');
+  s.call.delegate('d2');
+  await advance(1_000);
+  assert.equal(first.cancelled, 0);
+  first.say('Brakuje worka.');
+  first.finish();
+  await advance(1_000);
+  assert.equal(s.brain.turns.length, 1);
+  assert.equal(r.manager.status('phone', s.id)?.state, 'ready');
+});
+
+test('"tak" after a question is an answer, also while Claude is still busy', async () => {
+  const { s, first } = await busy();
+  first.say('Mam zacząć od karty?');
+  s.call.user('Tak.');
+  s.call.delegate('d2');
+  await advance(1_000);
+  first.finish('');
+  await advance(50);
+  assert.match(s.brain.turns[1]?.text ?? '', /"Tak\."/);
+});
+
+test('talking on before Claude has begun: one request with all the words, none lost', async () => {
+  const r = rig();
+  const s = await r.start();
+  s.call.user('sprawdź serwer ');
+  s.call.delegate('d1');
+  await advance(300);
+  s.call.user('i szafę');
+  s.call.delegate('d2');
+  await advance(300);
+  assert.equal(s.brain.turns[0].cancelled, 1);
+  assert.equal(s.brain.turns[1].text, '[voice turn 2]\nUser said (speech-to-text, may contain errors): "sprawdź serwer i szafę"');
+});
+
+test('a request that hangs does not block the next one for ever', async () => {
+  const { s, first } = await busy();
+  s.call.user('co z tym');
+  s.call.delegate('d2');
+  await advance(31_000, 500);
+  assert.equal(first.cancelled, 1);
+  assert.equal(s.brain.turns.length, 2);
+});
+
+test('hanging up with one request running and one waiting ends both', async () => {
+  const { r, s, first } = await busy();
+  s.call.user('i kabel');
+  s.call.delegate('d2');
+  await advance(1_000);
+  await r.manager.close('phone', s.id, 'user');
+  assert.equal(first.cancelled, 1);
+  await advance(40_000, 1_000);
+  assert.equal(s.brain.turns.length, 1);
+});
+
+// ---- the next session goes on where this one stopped ----
+
+const again = async (r: ReturnType<typeof rig>, source: string) => {
+  const { id } = await r.manager.create('phone', { ...r.request, source });
+  await settle();
+  return { id, call: r.calls.at(-1)!, brain: r.brains.at(-1)! };
+};
+
+test('after a dropped link the new session knows what was said, asked and started', async () => {
+  const { r, s } = await busy();
+  s.call.user(' mam wiatraki');
+  s.call.emit({ type: 'closed', reason: 'connection_lost', usageSeconds: 30 });
+  await settle();
+  const n = await again(r, 'reconnect');
+  assert.deepEqual(r.asked.at(-1), { reconnect: true, history: [{ role: 'user', text: 'sprawdź listę mam wiatraki' }] });
+  n.call.user(' i kabel', 1_000);
+  n.call.delegate('n1');
+  await advance(300);
+  const [first, link, said] = n.brain.turns.at(-1)!.text.split('\n');
+  assert.equal(first, '[voice turn 2]');
+  assert.match(link, /link had dropped/);
+  assert.match(said, /sprawdź listę.*mam wiatraki.*i kabel/, 'the unanswered request, the words after it and the new ones');
+});
+
+test('a new call within half an hour remembers too, but is greeted; later, or on another phone, it starts empty', async () => {
+  const r = rig();
+  const s = await r.start();
+  s.call.user('mam kartę');
+  await r.manager.close('phone', s.id, 'user');
+  await again(r, 'wake');
+  assert.deepEqual(r.asked.at(-1), { reconnect: false, history: [{ role: 'user', text: 'mam kartę' }] });
+  await r.start('tablet');
+  assert.deepEqual(r.asked.at(-1), { reconnect: false, history: undefined });
+  await r.manager.closeAll('paused');
+  await advance(31 * 60_000, 60_000);
+  await again(r, 'reconnect');
+  assert.deepEqual(r.asked.at(-1), { reconnect: false, history: undefined });
+});
+
+test('a job from the earlier session is still known, but does not keep the new one open', async () => {
+  const r = rig({ silenceCloseSec: 10 });
+  const s = await r.start();
+  s.call.delegate('d1');
+  await advance(300);
+  s.brain.turns[0].finish('Ok.<task:Raport:b>');
+  await settle();
+  await r.manager.close('phone', s.id, 'user');
+  const n = await again(r, 'wake');
+  assert.equal(r.manager.status('phone', n.id)?.tasks.length, 1);
+  await advance(11_000, 500);
+  assert.equal(n.call.closes(), 1);
+});
+
+test('the reason of a close that comes too late is still logged', async () => {
+  const r = rig();
+  const s = await r.start();
+  s.call.emit({ type: 'closed', reason: 'remote_hangup', usageSeconds: 1 });
+  await settle();
+  await assert.rejects(r.manager.close('phone', s.id, 'provider:ice_failed'), refused(404, /no such/));
+  assert.ok(r.logs.some((l) => l.msg === 'live.close.late' && l.data?.reason === 'provider:ice_failed'));
 });
 
 // ---- long work ----

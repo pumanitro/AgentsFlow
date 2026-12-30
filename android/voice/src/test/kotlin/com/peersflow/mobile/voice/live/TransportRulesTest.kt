@@ -42,6 +42,7 @@ class TransportRulesTest {
         )
         assertEquals(AudioLevels(0.25f, 0.5f), TransportRules.levels(stats, muted = false))
         assertEquals(AudioLevels(0f, 0.5f), TransportRules.levels(stats, muted = true))
+        assertEquals(AudioLevels(0.25f, 1f), TransportRules.levels(stats, muted = false, volume = 0.01f))
     }
 
     @Test fun levelsStayInRange() {

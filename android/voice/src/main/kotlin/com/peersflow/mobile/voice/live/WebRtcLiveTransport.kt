@@ -1,5 +1,6 @@
 package com.peersflow.mobile.voice.live
 
+import android.os.SystemClock
 import com.peersflow.mobile.voice.VoiceLog
 import com.peersflow.mobile.wire.AudioLevels
 import com.peersflow.mobile.wire.AudioRoute
@@ -53,6 +54,7 @@ internal class WebRtcLiveTransport(
     private val candidates = MutableStateFlow(0)
     private val onAudioError: (String) -> Unit = ::fail
     @Volatile private var muted = false
+    @Volatile private var cut = false
 
     // Engine thread only.
     private var released = false
@@ -62,6 +64,7 @@ internal class WebRtcLiveTransport(
     private var channel: DataChannel? = null
     private var source: AudioSource? = null
     private var track: AudioTrack? = null
+    private var cutAt = 0L
 
     override suspend fun createOffer(): String = step("offer_failed") {
         check(_state.value == TransportState.New) { "transport already used" }
@@ -93,6 +96,16 @@ internal class WebRtcLiveTransport(
         this.muted = muted
         if (muted) _levels.value = _levels.value.copy(mic = 0f)
         scope.launch { track?.setEnabled(!this@WebRtcLiveTransport.muted) }
+    }
+
+    override fun setSpeakerCut(cut: Boolean) {
+        this.cut = cut
+        scope.launch {
+            val volume = if (this@WebRtcLiveTransport.cut) CUT_VOLUME else 1.0
+            peer?.receivers?.forEach { (it.track() as? AudioTrack)?.setVolume(volume) }
+            cutAt = SystemClock.elapsedRealtime()
+            log.log("live speaker cut=${this@WebRtcLiveTransport.cut}")
+        }
     }
 
     override fun close() {
@@ -174,12 +187,17 @@ internal class WebRtcLiveTransport(
     private suspend fun pollLevels() {
         if (polling) return
         polling = true
+        var n = 0
         while (scope.isActive) {
+            val forLink = n++ % LINK_EVERY == 0
             peer?.getStats { report ->
                 val stats = report.statsMap.mapValues { (_, entry) -> entry.type to entry.members }
-                val now = TransportRules.levels(stats.values, muted)
+                // The report measures her voice after the volume, and for a moment after a change it is a mix of both.
+                val settling = SystemClock.elapsedRealtime() - cutAt < VOLUME_SETTLE_MS
+                val measured = TransportRules.levels(stats.values, muted, if (cut) CUT_VOLUME.toFloat() else 1f)
+                val now = if (settling) measured.copy(speaker = _levels.value.speaker) else measured
                 if (_state.value == TransportState.Connected) _levels.value = now
-                TransportRules.path(stats)?.let { (id, bytes) -> scope.launch { link.onTraffic(id, bytes) } }
+                if (forLink) TransportRules.path(stats)?.let { (id, bytes) -> scope.launch { link.onTraffic(id, bytes) } }
             }
             delay(LEVELS_EVERY_MS)
         }
@@ -248,7 +266,14 @@ internal class WebRtcLiveTransport(
     }
 
     private companion object {
-        const val LEVELS_EVERY_MS = 200L
+        const val LEVELS_EVERY_MS = 50L
+
+        /** [LinkWatch] counts reports and expects five a second. */
+        const val LINK_EVERY = 4
+
+        /** -40 dB: not heard, but still enough to measure when she pauses. */
+        const val CUT_VOLUME = 0.01
+        const val VOLUME_SETTLE_MS = 200L
     }
 }
 

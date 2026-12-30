@@ -3,13 +3,13 @@
 /**
  * The Mac side of live voice, end to end: real gateway + stand-in GPT-Live + REAL Claude.
  *
- *   node scripts/voice-proto/e2e-desktop/run.cjs                all scenarios, 7 Claude turns
+ *   node scripts/voice-proto/e2e-desktop/run.cjs                all scenarios, 12 Claude turns
  *   node scripts/voice-proto/e2e-desktop/run.cjs --only 3,4     some scenarios
  *   node scripts/voice-proto/e2e-desktop/run.cjs --fake-claude  checks this script itself, no Claude turn
  *   --no-build   reuse .dist-scoped/WP-22
  *
  * Claude is observed, not altered: spawn is wrapped only to copy the lines that go in and out,
- * and to refuse a 13th user message.
+ * and to refuse a 17th user message.
  */
 const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -18,13 +18,13 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '../../..');
-const OUT = path.join(ROOT, '.dist-scoped/WP-22');
+const OUT = process.env.E2E_OUT || path.join(ROOT, '.dist-scoped/WP-22');   // E2E_OUT with --no-build: check another build
 const MOBILE = path.join(OUT, 'electron/mobile');
 const PEER = process.env.E2E_PEER_DIR || '/Users/iij/.claude/jobs/106e55f3/tmp/pf-scratch-peer';
 const EVIDENCE = process.env.E2E_EVIDENCE_DIR || '/Users/iij/.claude/plan-and-execute/AgentsFlow-voice-prototype/evidence';
 const FAKE_PORT = Number(process.env.E2E_FAKE_PORT || 47890);
 const KEY = 'sk-standin';
-const MAX_TURNS = 12;
+const MAX_TURNS = 16;
 const TURN_MS = 90_000;
 const SILENCE_S = 10;
 const SLOW_S = 15;
@@ -151,8 +151,8 @@ async function pairPhone(gw) {
       const res = await fetch(base + route, { method, headers, body: body && JSON.stringify(body) });
       return { status: res.status, body: await res.json().catch(() => null) };
     },
-    async open(language) {
-      const r = await phone.api('POST', '/voice/live/sessions', { sdp: 'v=0\r\n', clientId: `c${Date.now()}`, source: 'e2e', language });
+    async open(language, source = 'e2e') {
+      const r = await phone.api('POST', '/voice/live/sessions', { sdp: 'v=0\r\n', clientId: `c${Date.now()}`, source, language });
       if (r.status !== 200 && r.status !== 201) throw new Error(`create: ${r.status} ${JSON.stringify(r.body)}`);
       phone.session = r.body.id;
       phone.provider = (await standIn()).creates.at(-1).sessionId;
@@ -426,6 +426,65 @@ async function noKeySession() {
   } finally { await g.stop(); }
 }
 
+// ---- the conversation must not break: 30 December 2026 ----
+
+/** The user keeps talking while Claude looks something up. */
+async function dictationSession() {
+  const g = await startGateway();
+  try {
+    const phone = await pairPhone(g.gw);
+    await phone.open('pl');
+    const script = path.join(slowDir, 'list-check.sh');
+    const mark = (name) => path.join(slowDir, name);
+    fs.writeFileSync(script, `#!/bin/sh\ntouch "${mark('list-started')}"\nsleep 6\ntouch "${mark('list-finished')}"\necho "Na liście ACI brakuje: worek antystatyczny"\n`, { mode: 0o755 });
+
+    await scenario(9, 'the user talks on while a lookup runs: the lookup is finished and spoken', async (check, seen) => {
+      const first = await say(phone, `Uruchom w Bashu skrypt ${script} i powiedz mi, czego brakuje na liście. Trwa sześć sekund i niczego nie zmienia.`);
+      await until('the lookup to run', () => fs.existsSync(mark('list-started')), TURN_MS);
+      await sleep(1_000);
+      const aha = await say(phone, 'Aha, dobra.');
+      await sleep(1_000);
+      const second = await say(phone, 'Ty przygotowuj w międzyczasie, a ja będę dyktował: mam kartę graficzną i śrubokręty.');
+      await until('the answer to the dictation', () => brainEvents(phone, second.id).find((e) => e.phase === 'done' || e.phase === 'failed'), TURN_MS);
+      await sleep(300);
+      const firstSaid = (await spokenFor(first.id)).map((s) => s.content).join(' ');
+      const secondSaid = (await spokenFor(second.id)).map((s) => s.content).join(' ');
+      const requests = since(first.at, 'in', (e) => e.type === 'user').map(({ e }) => requestText(e));
+      Object.assign(seen, { firstSaid, secondSaid, requests, ahaId: aha.id });
+      check('the lookup ran to its end', fs.existsSync(mark('list-finished')));
+      check('Claude was never told to stop', since(first.at, 'in', isInterrupt).length === 0, since(first.at, 'in', isInterrupt).length);
+      check('its result was spoken', /antystatyczn/i.test(firstSaid), firstSaid);
+      check('"Aha, dobra" did not become a request of its own', (await spokenFor(aha.id)).length === 0 && requests.length === 2, requests.length);
+      check('the dictated words reached Claude', /kartę graficzną i śrubokręty/.test(requests.at(-1)), requests.at(-1));
+      check('and were answered', secondSaid.length > 0, secondSaid);
+    });
+
+    await scenario(10, 'the voice link drops and comes back: the same conversation goes on', async (check, seen) => {
+      const fact = await say(phone, 'Zapamiętaj na czas tej rozmowy: mój serwer nazywa się Zefir. Potwierdź jednym zdaniem.');
+      await finish(phone, fact, '10 before the drop');
+      await control('POST', 'say', { userText: 'I mam jeszcze cztery wiatraki.', delegate: false }, phone.provider);
+      await sleep(200);
+      const turnsBefore = logs.filter((l) => l.msg === 'live.turn' && l.sessionId === phone.session).length;
+      await control('POST', 'close', { reason: 'connection_lost' }, phone.provider);
+      await until('the end of the old session', () => phone.live().some((e) => e.kind === 'closed'));
+      await phone.open('pl', 'reconnect');
+      const created = (await standIn()).creates.at(-1).body.session;
+      const history = (created.input ?? []).filter((m) => m.role !== 'developer').map((m) => `${m.role}: ${m.content[0].text}`);
+      const opening = (created.input ?? []).filter((m) => m.role === 'developer').map((m) => m.content[0].text).join(' ');
+      const d = await say(phone, 'Jak nazywa się mój serwer i co przed chwilą dodałem do listy?');
+      const r = await finish(phone, d, '10 after the drop');
+      const request = requestText(since(d.at, 'in', (e) => e.type === 'user')[0].e);
+      Object.assign(seen, { turnsBefore, history, opening, request, answer: r.text });
+      check('the voice model gets what was said before', history.some((h) => /Zefir/.test(h)) && history.some((h) => /wiatraki/.test(h)), history);
+      check('it does not greet the user again', !/^Greet the user now/.test(opening), opening);
+      check('words said just before the drop reach Claude', /cztery wiatraki/.test(request), request);
+      check('the turn number goes on', Number(/voice turn (\d+)/.exec(request)?.[1]) > 1, request.split('\n')[0]);
+      check('the answer knows both', /Zefir/i.test(r.text) && /wiatrak/i.test(r.text), r.text);
+    });
+    phone.close();
+  } finally { await g.stop(); }
+}
+
 function table(rows) {
   const cols = [['turn', 'turn'], ['ask', 'delegationToAskMs'], ['first text', 'firstTextMs'], ['first spoken', 'firstSayMs'], ['spoken on wire', 'firstSayOnWireMs'], ['done', 'doneMs'], ['Claude first text', 'claudeFirstTextMs'], ['load', 'load1'], ['tools', 'tools']];
   const cells = [cols.map(([h]) => h), ...rows.map((r) => cols.map(([, k]) => (Array.isArray(r[k]) ? r[k].join(' ') || '-' : String(r[k] ?? '-'))))];
@@ -444,6 +503,7 @@ async function main() {
   fake = await require(path.join(MOBILE, 'live/openai/fake-server.js')).startFakeLive({ port: FAKE_PORT });
   try {
     if ([1, 2, 3, 4, 5, 8].some(wanted)) await mainSession();
+    if ([9, 10].some(wanted)) await dictationSession();
     if (wanted(6)) await silenceSession();
     if (wanted(7)) await noKeySession();
   } finally {

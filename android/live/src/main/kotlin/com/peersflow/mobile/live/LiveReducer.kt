@@ -34,6 +34,9 @@ internal sealed interface LiveInput {
     data object Start : LiveInput
     data class SessionCreated(val id: String) : LiveInput
     data class Connected(val now: Long) : LiveInput
+
+    /** The voice link dropped and a new one is being made: captions, mute and the start time stay. */
+    data object Reconnecting : LiveInput
     data class Levels(val levels: AudioLevels, val now: Long) : LiveInput
     data class Route(val route: AudioRoute) : LiveInput
     data class Muted(val muted: Boolean) : LiveInput
@@ -51,7 +54,8 @@ internal object LiveReducer {
     fun reduce(m: LiveModel, i: LiveInput): LiveModel = when (i) {
         LiveInput.Start -> LiveModel(stage = Stage.CONNECTING)
         is LiveInput.SessionCreated -> m.copy(sessionId = i.id)
-        is LiveInput.Connected -> m.copy(stage = Stage.RUNNING, startedAtMs = i.now)
+        is LiveInput.Connected -> m.copy(stage = Stage.RUNNING, startedAtMs = m.startedAtMs ?: i.now)
+        LiveInput.Reconnecting -> quiet(m).copy(stage = Stage.CONNECTING, sessionId = null)
         is LiveInput.Levels -> levels(m, i)
         is LiveInput.Route -> m.copy(route = i.route)
         is LiveInput.Muted ->
@@ -73,6 +77,7 @@ internal object LiveReducer {
         sessionId = m.sessionId,
         startedAtMs = m.startedAtMs,
         route = m.route,
+        reconnecting = m.stage == Stage.CONNECTING && m.startedAtMs != null,
     )
 
     /** Who has the floor. LISA first: her voice can reach the microphone level, not the other way round. */

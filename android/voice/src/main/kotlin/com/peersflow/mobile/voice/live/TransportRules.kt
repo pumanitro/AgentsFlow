@@ -25,8 +25,8 @@ internal object TransportRules {
         return if (EVENT_TYPE.matches(type)) type else "other"
     }
 
-    /** Linear 0..1 levels out of a `getStats` report given as (stats type, members) pairs. */
-    fun levels(stats: Iterable<Pair<String, Map<String, Any?>>>, muted: Boolean): AudioLevels {
+    /** Linear 0..1 levels out of a `getStats` report given as (stats type, members) pairs. [volume]: what the far voice is played at. */
+    fun levels(stats: Iterable<Pair<String, Map<String, Any?>>>, muted: Boolean, volume: Float = 1f): AudioLevels {
         var mic = 0f
         var speaker = 0f
         for ((type, members) in stats) {
@@ -37,7 +37,7 @@ internal object TransportRules {
                 "inbound-rtp" -> speaker = maxOf(speaker, level)
             }
         }
-        return AudioLevels(mic = if (muted) 0f else mic, speaker = speaker)
+        return AudioLevels(mic = if (muted) 0f else mic, speaker = (speaker / volume).coerceAtMost(1f))
     }
 
     /** The path the phone sends on and the bytes received on all paths, out of a `getStats` report given as id to (stats type, members). */

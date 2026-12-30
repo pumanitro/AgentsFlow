@@ -40,6 +40,13 @@ class FakeLiveVoiceTransport(val dataChannelLabel: String = "oai-events") : Live
         this.muted = muted
     }
 
+    var speakerCut = false
+        private set
+
+    override fun setSpeakerCut(cut: Boolean) {
+        speakerCut = cut
+    }
+
     override fun close() {
         closeCount++
         state.value = TransportState.Closed

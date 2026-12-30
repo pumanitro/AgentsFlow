@@ -27,6 +27,12 @@ internal object LiveErrors {
     /** Causes that hand over to the classic flow by themselves. */
     val AUTO_FALLBACK = setOf("no_key", "no_credits", "budget", "mac_offline")
 
+    /** The Mac's `closed` reasons that mean the line broke, not that anybody ended the conversation. */
+    fun isDrop(reason: String): Boolean = reason in setOf("connection_lost", "remote_hangup", "close_requested", "unknown")
+
+    /** Worth another try while reconnecting: the network may need a moment. */
+    val RETRY = setOf(DROPPED, MAC_OFFLINE, CREATE_TIMEOUT, CONNECT_TIMEOUT)
+
     /** The code of a voice link that broke, or of one that could not be made. */
     fun ofTransport(reason: String?, otherwise: LiveError): LiveError = if (reason == "mic_failed") MIC_FAILED else otherwise
 
@@ -38,7 +44,8 @@ internal object LiveErrors {
     }
 
     fun ofApi(e: ApiResult.Err): LiveError = when {
-        e.transport -> MAC_OFFLINE
+        // `http_5xx` is a page of the tunnel, not an answer of the Mac app, which sends its own codes.
+        e.transport || e.code.startsWith("http_5") -> MAC_OFFLINE
         e.message.startsWith("live:") -> ofCode(e.message)
         e.code == "paused" -> PAUSED
         e.status == 401 -> UNPAIRED

@@ -18,6 +18,7 @@ import com.peersflow.mobile.wire.ServerEvent
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.TransportState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -41,6 +42,8 @@ import java.util.UUID
 /**
  * The one live conversation of this process. The screen may come and go; only [end], the Mac or a lost connection stop it.
  *
+ * A voice link that breaks is replaced by itself, up to [RETRIES] times in a row; the Mac continues the same conversation.
+ * While the Mac cannot be reached at all, the phone waits for the network, up to [OFFLINE_MS].
  * [active] stays true until the microphone is really released, so the wake word can take it over safely.
  */
 class LiveVoiceControllerImpl(
@@ -60,12 +63,27 @@ class LiveVoiceControllerImpl(
         var sessionId: String? = null
         var connected = false
         val typed = mutableListOf<String>()
+        val bargeIn = BargeIn()
+
+        /** When the current voice link came up; null before the first one. */
+        var upAt: Long? = null
+        var retries = 0
+
+        /** When the link that is being replaced broke. */
+        var brokeAt = 0L
+
+        /** Whether the Mac answered during this try. Without an answer nothing was started, so the try costs nothing. */
+        var reached = false
+
+        /** Completed when the Mac reports that the line broke. A new one for every link. */
+        var dropped = CompletableDeferred<String>()
 
         /** Events that arrive before the start call has answered with the session id. */
         val early = mutableListOf<ServerEvent.VoiceLive>()
     }
 
-    private class Failure(val error: LiveError) : Exception(error.code)
+    /** [detail]: what exactly broke, for the Mac's log. */
+    private class Failure(val error: LiveError, val detail: String? = null) : Exception(error.code)
 
     private val lock = Any()
     private var model = LiveModel()
@@ -123,27 +141,13 @@ class LiveVoiceControllerImpl(
 
     private suspend fun converse(run: Run) {
         try {
-            coroutineScope {
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    events.events.collect { if (it is ServerEvent.VoiceLive) onServer(run, it) }
-                }
-                launch { keepEventsOpen() }
-                val transport = connect(run)
-                launch { watchMac(run) }
-                launch { transport.route.collect { applyFor(run, LiveInput.Route(it)) } }
-                launch {
-                    // Sampled, not collected: a level that stays the same sends no update, but its duration matters.
-                    while (true) {
-                        applyFor(run, LiveInput.Levels(transport.levels.value, clock()))
-                        delay(SAMPLE_MS)
-                    }
-                }
-                lost(transport.state.first { it.isDown() })
+            while (true) {
+                delay(try { talk(run) } catch (e: Failure) { hangUpToRetry(run, e) ?: throw e })
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Failure) {
-            fail(run, e.error)
+            fail(run, e.error, e.detail)
         } catch (e: SecurityException) {
             fail(run, LiveErrors.MIC_DENIED)
         } catch (e: Exception) {
@@ -152,6 +156,67 @@ class LiveVoiceControllerImpl(
         }
     }
 
+    /** One voice link, from the offer until it breaks. */
+    private suspend fun talk(run: Run): Nothing = coroutineScope {
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            events.events.collect { if (it is ServerEvent.VoiceLive) onServer(run, it) }
+        }
+        launch { keepEventsOpen() }
+        val transport = connect(run)
+        launch { watchMac(run) }
+        launch { transport.route.collect { applyFor(run, LiveInput.Route(it)) } }
+        launch {
+            // Sampled, not collected: a level that stays the same sends no update, but its duration matters.
+            while (true) {
+                val levels = transport.levels.value
+                applyFor(run, LiveInput.Levels(if (run.bargeIn.cut) levels.copy(speaker = 0f) else levels, clock()))
+                delay(SAMPLE_MS)
+            }
+        }
+        launch {
+            var cut = false
+            while (true) {
+                val now = synchronized(lock) { run.bargeIn.hear(transport.levels.value, clock()) }
+                if (now != cut) transport.setSpeakerCut(now)
+                cut = now
+                delay(BargeIn.SAMPLE_MS)
+            }
+        }
+        val byMac = synchronized(lock) { run.dropped }
+        launch { throw Failure(LiveErrors.DROPPED, byMac.await()) }
+        lost(transport.state.first { it.isDown() })
+    }
+
+    /** Lets go of a broken link so that the next one can be made. The pause before that, or null when this conversation is over for good. */
+    private fun hangUpToRetry(run: Run, e: Failure): Long? {
+        synchronized(lock) {
+            if (current !== run) throw CancellationException("ended")
+            val up = run.upAt ?: return null              // it never worked: that is a failed start, not a dropped line
+            if (e.error !in LiveErrors.RETRY) return null
+            if (run.connected) {
+                run.brokeAt = clock()
+                if (clock() - up >= STABLE_MS) run.retries = 0
+            }
+            val offline = !run.reached && e.error == LiveErrors.MAC_OFFLINE
+            if (if (offline) clock() - run.brokeAt >= OFFLINE_MS else run.retries >= RETRIES) return null
+            if (!offline) run.retries++
+            Log.w(TAG, "voice link dropped (${e.detail ?: e.error.code}), ${if (offline) "no network" else "try ${run.retries}"}")
+            run.reached = false
+            run.transport?.close()
+            run.sessionId?.let { id -> scope.launch { api.liveClose(id, e.told()) } }
+            run.transport = null
+            run.sessionId = null
+            run.connected = false
+            run.early.clear()
+            run.bargeIn.reset()
+            run.dropped = CompletableDeferred()
+            apply(LiveInput.Reconnecting)
+            return if (offline) OFFLINE_RETRY_MS else RETRY_DELAY_MS * (run.retries - 1)   // the first try at once
+        }
+    }
+
+    private fun Failure.told() = listOfNotNull(error.code, detail).joinToString(":").take(REASON_MAX)
+
     /** Returns once both sides can hear each other. */
     private suspend fun connect(run: Run): LiveVoiceTransport {
         val config = when (val r = withTimeoutOrNull(CONFIG_MS) { api.liveConfig() }) {
@@ -159,6 +224,7 @@ class LiveVoiceControllerImpl(
             is ApiResult.Err -> throw Failure(LiveErrors.ofApi(r))
             is ApiResult.Ok -> r.value
         }
+        run.reached = true
         if (!config.available) throw Failure(LiveErrors.ofConfig(config.reason))
 
         val transport = transports.create(config.dataChannelLabel)
@@ -177,7 +243,7 @@ class LiveVoiceControllerImpl(
         val offer = withTimeoutOrNull(OFFER_MS) { transport.createOffer() } ?: throw Failure(LiveErrors.INTERNAL)
         val created = create(
             LiveSessionCreateRequest(
-                sdp = offer, clientId = UUID.randomUUID().toString(), source = run.source, peerId = session.prefs.value.voicePeerId,
+                sdp = offer, clientId = UUID.randomUUID().toString(), source = if (run.upAt == null) run.source else RECONNECT, peerId = session.prefs.value.voicePeerId,
             ),
         )
         adopt(run, created.id)
@@ -191,6 +257,7 @@ class LiveVoiceControllerImpl(
         val typed = synchronized(lock) {
             if (current === run) {
                 run.connected = true
+                run.upAt = clock()
                 apply(LiveInput.Connected(clock()))
             }
             run.typed.toList().also { run.typed.clear() }
@@ -201,7 +268,8 @@ class LiveVoiceControllerImpl(
 
     private suspend fun lost(state: TransportState): Nothing {
         delay(REASON_WAIT_MS)   // the Mac's `closed` event, which names the cause, may be right behind
-        throw Failure(LiveErrors.ofTransport((state as? TransportState.Failed)?.reason, LiveErrors.DROPPED))
+        val reason = (state as? TransportState.Failed)?.reason
+        throw Failure(LiveErrors.ofTransport(reason, LiveErrors.DROPPED), reason)
     }
 
     /**
@@ -303,13 +371,16 @@ class LiveVoiceControllerImpl(
                 return
             }
             if (e.sessionId != id) return
+            (e.event as? LiveVoiceEvent.Caption)?.let { if (it.speaker == "user") run.bargeIn.words(it.delta) }
         }
         val event = e.event
         when {
             // The Mac closes its side by itself after an error, but it may have no line to the provider: only our hang-up is sure.
             event is LiveVoiceEvent.State && event.state == "error" ->
                 finish(run, LiveInput.Failed(LiveErrors.ofCode(event.detail ?: "live:provider")), tellMac = null)
-            event is LiveVoiceEvent.Closed -> closedByMac(run, LiveErrors.ofClosed(event.reason))
+            event is LiveVoiceEvent.Closed ->
+                if (synchronized(lock) { run.connected } && LiveErrors.isDrop(event.reason)) run.dropped.complete("mac_${event.reason}")
+                else closedByMac(run, LiveErrors.ofClosed(event.reason))
             else -> applyFor(run, LiveInput.Server(event, clock()))
         }
     }
@@ -323,7 +394,7 @@ class LiveVoiceControllerImpl(
 
     // ---- the end ----
 
-    private fun fail(run: Run, error: LiveError) = finish(run, LiveInput.Failed(error), tellMac = error.code)
+    private fun fail(run: Run, error: LiveError, detail: String? = null) = finish(run, LiveInput.Failed(error), tellMac = Failure(error, detail).told())
 
     /**
      * Ends [run] once. The screen changes and the microphone goes silent at once. The voice link is cut before this
@@ -378,5 +449,18 @@ class LiveVoiceControllerImpl(
         const val SAMPLE_MS = 200L          // the pace at which the transport measures
         const val EVENTS_CHECK_MS = 5_000L
         const val EARLY_MAX = 100
+
+        /** Tries in a row to replace a dropped link; one that held for [STABLE_MS] starts the count again. */
+        const val RETRIES = 4
+        const val RETRY_DELAY_MS = 2_000L
+        const val STABLE_MS = 30_000L
+
+        /** How long, and how often, a dropped conversation looks for the Mac while nothing answers. */
+        const val OFFLINE_MS = 180_000L
+        const val OFFLINE_RETRY_MS = 3_000L
+        const val REASON_MAX = 60
+
+        /** Tells the Mac that this session continues the last one. */
+        const val RECONNECT = "reconnect"
     }
 }

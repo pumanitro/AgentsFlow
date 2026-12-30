@@ -161,7 +161,8 @@ data class LiveError(val code: String, val message: String, val canFallback: Boo
 data class AudioLevels(val mic: Float = 0f, val speaker: Float = 0f)                    // 0f..1f
 data class LiveUiState(val phase: LivePhase = LivePhase.IDLE, val muted: Boolean = false, val userCaption: String = "", val assistantCaption: String = "",
   val workingDetail: String? = null, val workingSinceMs: Long? = null, val micLevel: Float = 0f, val error: LiveError? = null,
-  val sessionId: String? = null, val startedAtMs: Long? = null, val route: AudioRoute = AudioRoute.SPEAKER)
+  val sessionId: String? = null, val startedAtMs: Long? = null, val route: AudioRoute = AudioRoute.SPEAKER,
+  val reconnecting: Boolean = false)                  // CONNECTING again after the voice link dropped
 sealed interface TransportState {
   data object New : TransportState
   data object Connecting : TransportState
@@ -171,11 +172,12 @@ sealed interface TransportState {
 }
 interface LiveVoiceTransport {                       // one per conversation
   val state: StateFlow<TransportState>
-  val levels: StateFlow<AudioLevels>
+  val levels: StateFlow<AudioLevels>                 // the speaker level is LISA's voice as it arrives, also while it is cut
   val route: StateFlow<AudioRoute>
   suspend fun createOffer(): String                  // audio track + data channel, ICE gathering complete (cap 3 s)
   suspend fun acceptAnswer(sdp: String)
   fun setMuted(muted: Boolean)
+  fun setSpeakerCut(cut: Boolean)                    // true: LISA is not heard, the call goes on
   fun close()
 }
 fun interface LiveVoiceTransportFactory { fun create(dataChannelLabel: String): LiveVoiceTransport }

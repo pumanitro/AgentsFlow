@@ -9,6 +9,8 @@ import com.peersflow.mobile.wire.LivePhase
 import com.peersflow.mobile.wire.LiveSessionCreateRequest
 import com.peersflow.mobile.wire.LiveSessionCreateResponse
 import com.peersflow.mobile.wire.LiveSessionStatus
+import com.peersflow.mobile.wire.LiveUiState
+import com.peersflow.mobile.wire.LiveVoiceConfig
 import com.peersflow.mobile.wire.LiveVoiceEvent
 import com.peersflow.mobile.wire.LiveVoiceTransportFactory
 import com.peersflow.mobile.wire.ServerEvent
@@ -37,6 +39,7 @@ class LiveVoiceControllerTest {
     /** Holds back or replaces single calls of the shared fake. */
     private class Api(val fake: FakeApiClient = FakeApiClient()) : ApiClient by fake {
         var createError: ApiResult.Err? = null
+        var configError: ApiResult.Err? = null
         var createGate: CompletableDeferred<Unit>? = null
         var closeHangs = false
         val closeAsked = mutableListOf<Pair<String, String>>()
@@ -64,7 +67,7 @@ class LiveVoiceControllerTest {
             return r
         }
 
-        override suspend fun liveConfig() = fake.liveConfig()
+        override suspend fun liveConfig(): ApiResult<LiveVoiceConfig> = configError ?: fake.liveConfig()
         override suspend fun liveText(id: String, req: com.peersflow.mobile.wire.LiveTextRequest) = fake.liveText(id, req)
     }
 
@@ -304,8 +307,8 @@ class LiveVoiceControllerTest {
     }
 
     @Test fun `any closed or error event hangs up the voice link at once, without asking the Mac`() {
-        val reasons = listOf("silence", "max_duration", "replaced", "stopped", "revoked", "paused", "scope", "close_requested", "expired",
-            "content", "remote_hangup", "connection_lost", "unknown", "user", "live:provider:503:busy", "live:no_key", "never_heard_of")
+        val reasons = listOf("silence", "max_duration", "replaced", "stopped", "revoked", "paused", "scope", "expired",
+            "content", "user", "live:provider:503:busy", "live:no_key", "never_heard_of")
         val events = reasons.map { LiveVoiceEvent.Closed(it, null, null) } + LiveVoiceEvent.State("error", "live:provider:0:timeout")
         for (e in events) rig { r ->
             r.api.closeHangs = true
@@ -339,17 +342,138 @@ class LiveVoiceControllerTest {
         assertEquals(listOf("live-1" to "timeout"), r.api.closeAsked)
     }
 
-    @Test fun `a lost voice link ends the conversation`() = rig { r ->
-        for (down in listOf(TransportState.Failed("ice"), TransportState.Closed)) {
+    @Test fun `a lost voice link is replaced by itself and the conversation goes on`() = rig { r ->
+        for ((i, down) in listOf(TransportState.Failed("ice_failed"), TransportState.Closed).withIndex()) {
             r.start()
-            r.transport.state.value = down
+            r.live.setMuted(i == 1)
+            val old = r.transport
+            old.state.value = down
             advanceTimeBy(1_501)
             runCurrent()
-            assertEquals(LivePhase.ERROR, r.ui.phase)
-            assertEquals("The voice connection was lost.", r.ui.error?.message)
-            assertFalse(r.live.active.value)
+            assertEquals(1, old.closeCount)
+            assertEquals("reconnect", r.api.fake.liveCreates.last().source)
+            assertEquals(LivePhase.LISTENING, r.ui.phase)
+            assertEquals("live-${i + 2}", r.ui.sessionId)
+            assertEquals("mute holds", i == 1, r.transport.muted)
+            assertTrue("the microphone service never stopped", r.service.on && r.live.active.value)
+            pass31(r)
         }
-        assertEquals(2, r.api.closeAsked.size)
+        assertEquals(listOf("live-1" to "provider:ice_failed", "live-2" to "provider"), r.api.closeAsked)
+        assertEquals(listOf("on"), r.service.log)
+    }
+
+    private fun pass31(r: Rig) = r.pass(31_000)
+
+    @Test fun `while it reconnects the screen says so and typed text waits`() = rig { r ->
+        r.start()
+        val since = r.ui.startedAtMs
+        r.event(LiveVoiceEvent.Caption("user", "mam kartę", 0, 100))
+        r.api.createGate = CompletableDeferred()
+        r.event(LiveVoiceEvent.Closed("connection_lost", 30, null))
+        assertEquals(LivePhase.CONNECTING, r.ui.phase)
+        assertEquals(R.string.live_reconnecting, LiveView.band(r.ui).label)
+        assertEquals("mam kartę", r.ui.userCaption)
+        r.live.sendTyped("i kabel")
+        r.api.createGate!!.complete(Unit)
+        runCurrent()
+        assertEquals(LivePhase.LISTENING, r.ui.phase)
+        assertFalse(r.ui.reconnecting)
+        assertEquals(since, r.ui.startedAtMs)
+        assertEquals("live-2" to "i kabel", r.api.fake.liveTexts.single().let { it.first to it.second.text })
+    }
+
+    @Test fun `a line that stays dead is given up after four tries`() = rig { r ->
+        r.start()
+        r.api.createError = ApiResult.Err("transport", "timeout", 0, transport = true)
+        r.transport.state.value = TransportState.Failed("ice_failed")
+        r.pass(1_501 + 2_000 + 4_000)
+        assertEquals("still trying", LivePhase.CONNECTING, r.ui.phase)
+        r.pass(6_001)
+        assertEquals(LivePhase.ERROR, r.ui.phase)
+        r.assertReleased()
+    }
+
+    @Test fun `a phone that is off the network for over a minute comes back to the same conversation`() = rig { r ->
+        r.start()
+        r.pass(31_000)
+        // 30 December 2026: the phone was unreachable for 53 to 83 s, and nothing it asked got an answer.
+        r.api.configError = offline
+        r.api.createError = offline
+        r.transport.state.value = TransportState.Failed("ice_failed")
+        r.pass(83_000)
+        assertEquals("still trying", LivePhase.CONNECTING, r.ui.phase)
+        r.api.configError = null
+        r.api.createError = null
+        r.pass(10_000)
+        assertEquals(LivePhase.LISTENING, r.ui.phase)
+        assertEquals("reconnect", r.api.fake.liveCreates.last().source)
+        assertTrue(r.service.on && r.live.active.value)
+    }
+
+    @Test fun `without any network it gives up after three minutes and opens no paid session`() = rig { r ->
+        r.start()
+        r.api.configError = offline
+        r.transport.state.value = TransportState.Failed("ice_failed")
+        r.pass(180_000)
+        assertEquals("still trying", LivePhase.CONNECTING, r.ui.phase)
+        r.pass(10_000)
+        assertEquals(LivePhase.ERROR, r.ui.phase)
+        assertEquals("mac_offline", r.ui.error?.code)
+        assertEquals(1, r.api.fake.liveCreates.size)
+        r.assertReleased()
+    }
+
+    @Test fun `an error page of the tunnel is waited out like a missing network`() = rig { r ->
+        r.start()
+        r.api.configError = ApiResult.Err("http_530", "<html>", 530)
+        r.transport.state.value = TransportState.Failed("ice_failed")
+        r.pass(40_000)
+        r.api.configError = null
+        r.pass(5_000)
+        assertEquals(LivePhase.LISTENING, r.ui.phase)
+    }
+
+    @Test fun `End while the network is away ends it`() = rig { r ->
+        r.start()
+        r.api.configError = offline
+        r.transport.state.value = TransportState.Failed("ice_failed")
+        r.pass(60_000)
+        r.live.end("user")
+        r.pass(10_000)
+        assertEquals(LivePhase.ENDED, r.ui.phase)
+        r.assertReleased()
+    }
+
+    @Test fun `End while reconnecting ends it`() = rig { r ->
+        r.start()
+        r.api.createGate = CompletableDeferred()
+        r.event(LiveVoiceEvent.Closed("remote_hangup", 30, null))
+        r.live.end("user")
+        r.api.createGate!!.complete(Unit)
+        r.pass(10_000)
+        assertEquals(LivePhase.ENDED, r.ui.phase)
+        r.assertReleased()
+        assertTrue("the late session is closed", "live-2" to "abandoned" in r.api.closeAsked)
+    }
+
+    @Test fun `out of credit while reconnecting is final`() = rig { r ->
+        r.start()
+        r.api.createError = ApiResult.Err("unavailable", "live:no_credits", 503)
+        r.event(LiveVoiceEvent.Closed("connection_lost", 30, null))
+        assertEquals("no_credits", r.ui.error?.code)
+        r.assertReleased()
+    }
+
+    @Test fun `only an end the user did not choose is a break`() {
+        val talking = LiveUiState(LivePhase.LISTENING)
+        val again = LiveUiState(LivePhase.CONNECTING, reconnecting = true)
+        assertTrue(LiveView.isBreak(talking, again))
+        assertTrue(LiveView.isBreak(talking, LiveUiState(LivePhase.ERROR, error = LiveErrors.DROPPED)))
+        assertTrue(LiveView.isBreak(talking, LiveUiState(LivePhase.ENDED, error = LiveErrors.ofClosed("silence").line)))
+        assertTrue(LiveView.isBreak(again, LiveUiState(LivePhase.ERROR, error = LiveErrors.DROPPED)))
+        assertFalse(LiveView.isBreak(talking, LiveUiState(LivePhase.ENDED)))
+        assertFalse(LiveView.isBreak(again, talking))
+        assertFalse(LiveView.isBreak(LiveUiState(LivePhase.CONNECTING), LiveUiState(LivePhase.ERROR, error = LiveErrors.DROPPED)))
     }
 
     @Test fun `a microphone that fails later is named`() = rig { r ->
@@ -544,5 +668,27 @@ class LiveVoiceControllerTest {
             assertEquals(c.name, 0, r.api.closeAsked.size)
             r.assertReleased()
         }
+    }
+
+    // ---- the user has the floor ----
+
+    @Test fun `the user speaks over LISA - her voice goes off at once and comes back after the old sentence`() = rig { r ->
+        r.start()
+        r.transport.levels.value = AudioLevels(mic = 0.003f, speaker = 0.2f)
+        r.pass(3_000)
+        assertFalse(r.transport.speakerCut)
+        assertEquals(LivePhase.ASSISTANT_SPEAKING, r.ui.phase)
+        r.transport.levels.value = AudioLevels(mic = 0.2f, speaker = 0.2f)
+        r.pass(200)
+        assertTrue(r.transport.speakerCut)
+        r.pass(1_000)
+        assertEquals("the screen shows who has the floor", LivePhase.USER_SPEAKING, r.ui.phase)
+        r.event(LiveVoiceEvent.Caption("user", "Stop.", 0, 0))
+        r.transport.levels.value = AudioLevels(mic = 0.003f, speaker = 0.2f)
+        r.pass(2_000)
+        assertTrue(r.transport.speakerCut)
+        r.transport.levels.value = AudioLevels(mic = 0.003f)
+        r.pass(1_200)
+        assertFalse(r.transport.speakerCut)
     }
 }

@@ -25,7 +25,7 @@ export function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; r
 
 /** One paid session at the fake voice service. */
 export class FakeCall {
-  commands: string[] = [];             // 'say:<id>:<text>' | 'note:<id>:<text>' | 'close', in order
+  commands: string[] = [];             // 'say:<id>:<text>' | 'note:<id>:<text>' | 'instruct:<text>' | 'close', in order
   attached = true;
   attaches: number[] = [];
   closeResult: { usageSeconds: number | null; reason: string } = { usageSeconds: 60, reason: 'close_requested' };
@@ -49,7 +49,7 @@ export class FakeCall {
       if (call.appendError) throw call.appendError;
     };
     return {
-      say: append('say'), note: append('note'), instruct: async () => {}, setMicMuted: async () => {},
+      say: append('say'), note: append('note'), instruct: async (text) => { call.commands.push(`instruct:${text}`); }, setMicMuted: async () => {},
       async close() {
         call.commands.push('close');
         if (call.closeGate) await call.closeGate;
@@ -128,6 +128,7 @@ export function rig(over: Partial<LiveVoiceSettings> = {}, userDataDir = fs.mkdt
   const spawned: { peerId: string; title: string; brief: string }[] = [];
   const logs: { msg: string; data?: Record<string, unknown> }[] = [];
   const configs: VoiceFrontendSessionConfig[] = [];
+  const asked: { reconnect: boolean; history: unknown }[] = [];   // what each session was opened with
   const knobs = {
     hasKey: true,
     createGate: null as Promise<unknown> | null,
@@ -165,11 +166,11 @@ export function rig(over: Partial<LiveVoiceSettings> = {}, userDataDir = fs.mkdt
     userDataDir, settings: { ...SETTINGS, ...over }, now: () => Date.now(), log: (msg, data) => { logs.push({ msg, data }); },
   };
   const manager = createLiveVoiceManager(deps, {
-    buildSessionConfig: (o) => ({ instructions: `lang:${o.language}`, voice: o.voice, speechEagerness: 'medium', acknowledgementDelayMs: 0, standby: null }),
+    buildSessionConfig: (o) => (asked.push({ reconnect: !!o.reconnect, history: o.history }), { instructions: `lang:${o.language}`, voice: o.voice, speechEagerness: 'medium', acknowledgementDelayMs: 0, standby: null }),
   });
   const request = { sdp: 'v=0 offer', clientId: 'c1', source: 'test' };
   return {
-    manager, calls, brains, sent, spawned, logs, configs, knobs, deps, userDataDir, request,
+    asked, manager, calls, brains, sent, spawned, logs, configs, knobs, deps, userDataDir, request,
     /** A connected session: its id, the voice service's side and the brain. */
     async start(deviceId = 'phone') {
       const res = await manager.create(deviceId, request);

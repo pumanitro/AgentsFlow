@@ -18,6 +18,9 @@ internal data class Band(@StringRes val label: Int, val fill: Long, val ink: Lon
 /** The line under the band; [text] wins over [id], and goes into it when both are set. */
 internal data class Hint(@StringRes val id: Int?, val text: String? = null)
 
+internal fun LivePhase.isTalking() =
+    this == LivePhase.LISTENING || this == LivePhase.USER_SPEAKING || this == LivePhase.ASSISTANT_SPEAKING || this == LivePhase.WORKING
+
 internal enum class EndAction { CLASSIC, AGAIN, CLOSE }
 
 internal object LiveView {
@@ -25,7 +28,7 @@ internal object LiveView {
     const val AUTO_FALLBACK_MS = 1_500L
 
     fun band(ui: LiveUiState): Band = when (ui.phase) {
-        LivePhase.IDLE, LivePhase.CONNECTING -> neutral(R.string.live_connecting)
+        LivePhase.IDLE, LivePhase.CONNECTING -> neutral(if (ui.reconnecting) R.string.live_reconnecting else R.string.live_connecting)
         LivePhase.ENDED -> neutral(R.string.live_ended)
         LivePhase.ERROR -> solid(R.string.live_failed, Palette.ERR)
         LivePhase.ASSISTANT_SPEAKING -> solid(R.string.live_speaking, Palette.INFO)
@@ -35,7 +38,7 @@ internal object LiveView {
     }
 
     fun hint(ui: LiveUiState): Hint = when (ui.phase) {
-        LivePhase.IDLE, LivePhase.CONNECTING -> Hint(R.string.live_hint_connecting)
+        LivePhase.IDLE, LivePhase.CONNECTING -> Hint(if (ui.reconnecting) R.string.live_hint_reconnecting else R.string.live_hint_connecting)
         LivePhase.WORKING -> working(ui)
         else -> when {
             ui.muted -> Hint(R.string.live_hint_muted)
@@ -50,6 +53,10 @@ internal object LiveView {
 
     fun workingSeconds(ui: LiveUiState, nowMs: Long): Int? =
         if (ui.phase == LivePhase.WORKING) ui.workingSinceMs?.let { ((nowMs - it).coerceAtLeast(0) / 1000).toInt() } else null
+
+    /** The user can no longer be heard and did not choose that: it has to be audible, the phone is often in a pocket. */
+    fun isBreak(before: LiveUiState, now: LiveUiState) =
+        before.phase.isTalking() && (now.reconnecting || isOver(now) && now.error != null) || before.reconnecting && isOver(now) && now.error != null
 
     fun isOver(ui: LiveUiState) = ui.phase == LivePhase.ERROR || ui.phase == LivePhase.ENDED
 

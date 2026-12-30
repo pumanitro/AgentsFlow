@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import com.peersflow.mobile.wire.LivePhase
 import com.peersflow.mobile.wire.LiveVoiceController
 import com.peersflow.mobile.wire.VoiceHooks
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -52,14 +53,16 @@ class LiveVoiceService : LifecycleService() {
             stopSelf()
         }
         lifecycleScope.launch {
-            var before = live.ui.value.phase
-            live.ui.map { it.phase }.distinctUntilChanged().collect {
-                if (before == LivePhase.CONNECTING && it.isTalking()) launch { LiveEarcons.ready() }
+            var before = live.ui.value
+            live.ui.distinctUntilChanged { a, b -> a.phase == b.phase }.collect {
+                // The service stops right after the end, and the sound that says so has to outlive it.
+                if (before.phase == LivePhase.CONNECTING && it.phase.isTalking()) launch { LiveEarcons.ready() }
+                else if (LiveView.isBreak(before, it)) launch(NonCancellable) { LiveEarcons.lost() }
                 before = it
             }
         }
         lifecycleScope.launch {
-            live.ui.map { statusText(it.phase, it.muted) }.distinctUntilChanged().collect {
+            live.ui.map { statusText(it.phase, it.muted, it.reconnecting) }.distinctUntilChanged().collect {
                 getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(it))
             }
         }
@@ -81,7 +84,7 @@ class LiveVoiceService : LifecycleService() {
         val state = live?.ui?.value
         return try {
             ServiceCompat.startForeground(
-                this, NOTIFICATION_ID, notification(statusText(state?.phase ?: LivePhase.CONNECTING, state?.muted == true)),
+                this, NOTIFICATION_ID, notification(statusText(state?.phase ?: LivePhase.CONNECTING, state?.muted == true, state?.reconnecting == true)),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
             true
@@ -91,10 +94,8 @@ class LiveVoiceService : LifecycleService() {
         }
     }
 
-    private fun LivePhase.isTalking() =
-        this == LivePhase.LISTENING || this == LivePhase.USER_SPEAKING || this == LivePhase.ASSISTANT_SPEAKING || this == LivePhase.WORKING
-
-    private fun statusText(phase: LivePhase, muted: Boolean): Int = when {
+    private fun statusText(phase: LivePhase, muted: Boolean, reconnecting: Boolean): Int = when {
+        reconnecting -> R.string.live_reconnecting
         phase == LivePhase.CONNECTING -> R.string.live_connecting
         muted -> R.string.live_notification_muted
         else -> R.string.live_notification_open

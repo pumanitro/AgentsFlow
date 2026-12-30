@@ -8,7 +8,9 @@ import type { BrainEvent, BrainTurn, FrontendEvent, LiveVoiceDeps, SpeechChunker
 import type { BrainLease } from './brains';
 import type { Meter } from './budget';
 import { createCaptions } from './captions';
-import { createLedger, renderRequest } from './ledger';
+import { createHistory, type Carry, type Task } from './carry';
+import { isHush, isHushAlone, isListeningSound, isOnlyHush, isStop, isUnfinished } from './intent';
+import { createLedger, renderRequest, type LedgerEntry } from './ledger';
 import { liveCode, liveCodeOf, type ProviderLink } from './provider';
 import { later, message, settledWithin, type Timer } from './timing';
 
@@ -26,6 +28,27 @@ const TYPED_NOTE_MAX = 900;         // the voice service takes short appends; th
 const TASKS_IN_REQUEST = 5;
 const OUTBOX_RETRY_MS = 250;
 const CLOSE_REPLY_MS = 16_000;
+/** A request that waits for the one before it is asked after this long in any case. */
+const QUEUE_MAX_MS = 30_000;
+
+// The user has the floor. The voice model is asked to respect that, but text handed to it is spoken when it likes,
+// so nothing is handed over while the user talks. Claude rarely answers within a second, so this costs no time.
+/** Quiet after the user's last word before an answer may be spoken. */
+const FLOOR_MS = 1_000;
+/** The same after "mhm": they are only listening. */
+const FLOOR_LISTENING_MS = 500;
+/** The same, and for asking Claude, when the user stopped in the middle of a sentence. */
+const FLOOR_UNFINISHED_MS = 3_000;
+/** A request is asked after this long even when the words never stop (a television, a long story). */
+const SETTLE_MAX_MS = 15_000;
+/** After "stop" nothing is said by itself for this long, unless the user asks something. */
+const HUSH_MS = 8_000;
+/** "Stop" may be the first half of a longer word that is still arriving. */
+const HUSH_WORD_MS = 300;
+/** "Wystarczy" may be the beginning of a sentence. */
+const HUSH_ALONE_MS = 700;
+/** Words closer together than this belong to one stretch of speech. */
+const BREATH_MS = 1_200;
 
 /** One line of the timing log. `answer` and `request` are filled only when the owner switched text logging on. */
 export interface TurnRecord {
@@ -37,15 +60,21 @@ type Ended = { usageSec: number | null; costUsd: number | null };
 interface Turn {
   delegationId: string; at: number; live: boolean; settle: Timer | null;
   handle: BrainTurn | null; number: number; askedAt: number | null; chunker: SpeechChunker;
+  heard: boolean;                                // its words have stopped arriving
+  waits: boolean;                                // the voice model knows that the sentence is not finished
+  entries: LedgerEntry[]; working: boolean;     // what was asked, and whether Claude has begun to answer or to look something up
+  asks: boolean;                                 // its last words so far are a question to the user
   gotText: boolean; firstTextAt: number | null; firstSayAt: number | null; lastNoteAt: number; request: string; answer: string;
 }
-interface Task { conversationId: string; title: string; outcome: string | null }
 interface Outgoing { kind: 'say' | 'note'; text: string; delegationId: string | null; turn: Turn | null }
 
 const clip = (s: string, max: number): string => {
   const t = s.replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 };
+
+export const outcomeLine = (item: FeedItem): string =>
+  clip([item.spoken, item.needs && `It needs a decision: ${clip(item.needs, NEEDS_MAX)}`].filter(Boolean).join(' '), 1_000);
 
 export class LiveSession {
   private state: LiveVoiceState = 'connecting';
@@ -54,22 +83,40 @@ export class LiveSession {
   private closing: Promise<Ended> | null = null;
   private readonly ledger = createLedger();
   private readonly captions = createCaptions((c) => this.send(c));
+  private readonly history: ReturnType<typeof createHistory>;
   private turn: Turn | null = null;
+  private next: Turn | null = null;            // asked when `turn` has ended
   private turnCount = 0;
   private interrupted = false;
+  private link: 'reconnected' | 'new call' | null;      // told to Claude once, when this session continues another
   private readonly tasks: Task[] = [];
+  private readonly earlierTasks: number;       // the first ones, from the session before: they do not keep this one open
   private spawning = 0;
   private outbox: Outgoing[] = [];
   private outboxTimer: Timer | null = null;
+  private breath = '';                         // what the user has said in this stretch of speech
+  private hushed = false;                      // "stop" in this stretch has been acted on
+  private hushTimer: Timer | null = null;
+  private quietUntil = 0;
   private activeAt: number;
   private silenceTimer: Timer | null = null;
   private maxTimer: Timer | null = null;
 
   constructor(private readonly o: {
     id: string; deviceId: string; peerId: string; startedAt: number; deps: LiveVoiceDeps; lease: BrainLease; link: ProviderLink; meter: Meter;
-    onTurn: (r: TurnRecord) => void; onGone: () => void;
+    /** What the previous session on this phone left, and whether this one only replaces a dropped link. */
+    before?: Carry | null; reconnect?: boolean;
+    onTurn: (r: TurnRecord) => void; onGone: (left: Carry) => void; onClosed: () => void;
   }) {
     this.activeAt = o.startedAt;
+    this.history = createHistory(o.before?.history);
+    this.link = !o.before ? null : o.reconnect ? 'reconnected' : 'new call';
+    this.earlierTasks = o.before?.tasks.length ?? 0;
+    if (o.before) {
+      this.turnCount = o.before.turns;
+      this.ledger.restore(o.before.pending);
+      this.tasks.push(...o.before.tasks);
+    }
   }
 
   get id(): string { return this.o.id; }
@@ -107,7 +154,9 @@ export class LiveSession {
       case 'assistant.transcript': {
         const speaker = e.type === 'user.transcript' ? 'user' : 'assistant';
         this.touch();
+        if (speaker === 'user') this.hear(e.delta);
         this.ledger.add({ speaker, text: e.delta, startMs: e.startMs, endMs: e.endMs, at: this.now() });
+        this.history.add(speaker, e.delta);
         this.captions.push({ speaker, delta: e.delta, startMs: e.startMs, endMs: e.endMs });
         break;
       }
@@ -123,38 +172,140 @@ export class LiveSession {
     }
   }
 
+  // ---- whose turn it is to speak ----
+
+  /** Call before the words go into the ledger: it knows when the last ones came. */
+  private hear(delta: string): void {
+    if (this.now() - (this.ledger.lastUserAt() ?? -Infinity) > BREATH_MS) { this.breath = ''; this.hushed = false; }
+    this.breath += delta;
+    if (this.hushTimer) clearTimeout(this.hushTimer);
+    this.hushTimer = null;
+    if (this.hushed || !(isHush(this.breath) || isHushAlone(this.breath))) return;
+    if (isHush(this.breath) && /[^\p{L}\p{N}]$/u.test(this.breath)) this.hush();
+    else this.hushTimer = later(isHush(this.breath) ? HUSH_WORD_MS : HUSH_ALONE_MS, () => { this.hushTimer = null; this.hush(); });
+  }
+
+  /**
+   * "Stop": the answer ends here. The voice model does not report a plain "stop", so without this the sentences Claude
+   * still has to say would follow it. Results of long tasks are kept; they come later.
+   */
+  private hush(): void {
+    if (!this.open) return;
+    this.hushed = true;
+    this.quietUntil = this.now() + HUSH_MS;
+    const before = this.outbox.length;
+    this.outbox = this.outbox.filter((x) => x.kind !== 'say' || x.delegationId === null);
+    if (this.outbox.length < before) this.interrupted = true;
+    if (this.turn && this.turn.askedAt !== null) {
+      this.dropTurn(this.turn);
+      this.interrupted = true;
+      this.promote();
+      this.ready();
+    }
+    const conn = this.o.link.connection();
+    if (conn?.attached) conn.instruct('The user said stop. Stop speaking now. Do not confirm it and say nothing more until the user speaks again.').catch((e) => this.log('live.append', { kind: 'hush', ok: false, error: message(e) }));
+    this.log('live.hush', {});
+  }
+
+  /** How long an answer still has to wait for the user to finish, in ms. */
+  private floorTaken(): number {
+    const quiet = isListeningSound(this.breath) ? FLOOR_LISTENING_MS : isUnfinished(this.breath) ? FLOOR_UNFINISHED_MS : FLOOR_MS;
+    return Math.max((this.ledger.lastUserAt() ?? -Infinity) + quiet, this.quietUntil) - this.now();
+  }
+
   // ---- a request to the brain ----
 
   private onDelegation(delegationId: string): void {
     const at = this.now();
     this.touch();
-    if (this.turn) this.dropTurn(this.turn);
+    // Not asked yet: its words are still in the ledger, so this request carries them too.
+    if (this.next) this.dropTurn(this.next);
+    if (this.turn && this.turn.askedAt === null) this.dropTurn(this.turn);
     const turn: Turn = {
-      delegationId, at, live: true, settle: null, handle: null, number: 0, askedAt: null, chunker: this.o.deps.createChunker(),
+      delegationId, at, live: true, settle: null, handle: null, number: 0, askedAt: null, chunker: this.o.deps.createChunker(), heard: false, waits: false, entries: [], working: false, asks: false,
       gotText: false, firstTextAt: null, firstSayAt: null, lastNoteAt: -Infinity, request: '', answer: '',
     };
-    this.turn = turn;
-    this.sendBrain(turn, 'started');
+    if (this.turn) this.next = turn; else { this.turn = turn; this.sendBrain(turn, 'started'); }
     this.setState('working');
     this.settle(turn);
   }
 
-  /** The transcript can trail the delegation event: ask once the user's words stop arriving. */
+  /**
+   * Ask once the user has finished: the transcript can trail the delegation event, and the voice model can report a
+   * request while the user is still in the middle of a sentence.
+   */
   private settle(turn: Turn): void {
     const ms = this.o.deps.settings.settleMs;
-    const due = Math.min(Math.max(turn.at, this.ledger.lastUserAt() ?? 0) + ms, turn.at + 2 * ms);
-    const left = due - this.now();
-    if (left <= 0) { void this.ask(turn); return; }
-    turn.settle = later(left, () => this.settle(turn));
+    const unfinished = isUnfinished(this.breath) && this.ledger.userWords() !== '';
+    const last = Math.max(turn.at, this.ledger.lastUserAt() ?? 0);
+    const due = (quiet: number): number => Math.min(last + quiet, turn.at + SETTLE_MAX_MS) - this.now();
+    if (due(ms) > 0) { turn.settle = later(due(ms), () => this.settle(turn)); return; }
+    if (unfinished && due(FLOOR_UNFINISHED_MS) > 0) {
+      if (!turn.waits) {       // also takes back the acknowledgement the voice service would speak by itself
+        turn.waits = true;
+        this.put({ kind: 'note', text: 'The user is in the middle of a sentence. Say nothing and let them finish.', delegationId: turn.delegationId, turn });
+      }
+      turn.settle = later(Math.min(ms, due(FLOOR_UNFINISHED_MS)), () => this.settle(turn));
+      return;
+    }
+    turn.settle = null;
+    turn.heard = true;
+    if (isOnlyHush(this.ledger.userWords())) {      // `hush` has done the work
+      this.dropTurn(turn);
+      this.sendBrain(turn, 'done');
+      this.ready();
+      return;
+    }
+    if (turn === this.next) this.whileBusy(turn, this.turn!); else void this.ask(turn);
+  }
+
+  /**
+   * The user spoke while Claude was busy. Talking on is not a wish to stop: people think aloud, dictate and say "mhm".
+   * So running work goes on and the new words come after it; only a plain "stop" ends it.
+   */
+  private whileBusy(turn: Turn, busy: Turn): void {
+    const said = this.ledger.userWords();
+    if (isStop(said)) {
+      this.dropTurn(busy);
+      this.interrupted = true;
+      this.promote();
+    } else if (isListeningSound(said) && !busy.asks) {      // after a question "tak" is an answer
+      this.dropTurn(turn);
+      this.put({ kind: 'note', text: 'The user is only listening along. The answer to the earlier request is still coming; say nothing now.', delegationId: turn.delegationId, turn: null });
+    } else if (!busy.working) {
+      // Nothing has come of it yet, so nothing is lost: one request with everything the user said.
+      this.ledger.restore(busy.entries);
+      this.dropTurn(busy);
+      this.promote();
+    } else {
+      this.put({ kind: 'note', text: 'The earlier request is still being worked on and its answer comes first. This one is next.', delegationId: turn.delegationId, turn });
+      turn.settle = later(QUEUE_MAX_MS, () => { if (this.turn) this.dropTurn(this.turn); this.interrupted = true; this.promote(); });
+    }
+  }
+
+  /** The waiting request takes its turn. While its words are still coming in, `settle` asks it. */
+  private promote(): void {
+    const turn = this.next;
+    if (!turn || !this.open) return;
+    if (turn.heard && turn.settle) { clearTimeout(turn.settle); turn.settle = null; }
+    this.next = null;
+    this.turn = turn;
+    this.sendBrain(turn, 'started');
+    this.setState('working');
+    if (turn.heard) void this.ask(turn);
   }
 
   private async ask(turn: Turn): Promise<void> {
     await this.o.lease.ready();
     if (!turn.live) return;
     turn.askedAt = this.now();
+    this.quietUntil = 0;
     turn.number = ++this.turnCount;
-    turn.request = renderRequest({ turn: turn.number, slice: this.ledger.take(), interrupted: this.interrupted, tasks: this.tasks.slice(-TASKS_IN_REQUEST) });
+    const slice = this.ledger.take();
+    turn.entries = slice.entries;
+    turn.request = renderRequest({ turn: turn.number, slice, interrupted: this.interrupted, link: this.link, tasks: this.tasks.slice(-TASKS_IN_REQUEST) });
     this.interrupted = false;
+    this.link = null;
     try {
       turn.handle = this.o.lease.brain().ask(turn.request, (e) => this.onBrain(turn, e));
     } catch (e) { this.failTurn(turn, message(e)); return; }
@@ -169,11 +320,13 @@ export class LiveSession {
     if (!turn.live) return;
     switch (e.type) {
       case 'text':
-        turn.gotText = true;
+        turn.gotText = turn.working = true;
+        if (e.delta.trim()) turn.asks = e.delta.trimEnd().endsWith('?');
         turn.firstTextAt ??= this.now();
         this.speak(turn, turn.chunker.push(e.delta));
         break;
       case 'tool':
+        turn.working = true;
         this.speak(turn, turn.chunker.flush());   // "let me check" is worth hearing now, not after the tool
         if (this.now() - turn.lastNoteAt < NOTE_EVERY_MS) break;
         turn.lastNoteAt = this.now();
@@ -215,6 +368,7 @@ export class LiveSession {
     turn.live = false;
     if (this.turn === turn) this.turn = null;
     this.touch();
+    this.promote();
     this.ready();
     this.record(turn, outcome);
   }
@@ -222,12 +376,12 @@ export class LiveSession {
   /** Stops an unfinished turn: nothing more of it is spoken and its long-work markers are never read. */
   private dropTurn(turn: Turn): void {
     turn.live = false;
-    this.turn = null;
+    if (this.turn === turn) this.turn = null;
+    if (this.next === turn) this.next = null;
     if (turn.settle) clearTimeout(turn.settle);
     this.outbox = this.outbox.filter((x) => x.turn !== turn);
     if (turn.handle) this.o.lease.cancel(turn.handle);
     if (turn.askedAt === null) return;      // never sent: its words are still in the ledger for the next request
-    this.interrupted = true;
     this.sendBrain(turn, 'done');
     this.record(turn, 'interrupted');
   }
@@ -265,7 +419,7 @@ export class LiveSession {
   onOutcome(item: FeedItem): void {
     const task = this.tasks.find((t) => t.conversationId === item.conversationId);
     if (!task || !this.open) return;
-    task.outcome = clip([item.spoken, item.needs && `It needs a decision: ${clip(item.needs, NEEDS_MAX)}`].filter(Boolean).join(' '), 1_000);
+    task.outcome = outcomeLine(item);
     this.touch();
     this.put({ kind: 'say', text: `The task "${task.title}" has a result: ${task.outcome}`, delegationId: null, turn: null });
   }
@@ -273,7 +427,9 @@ export class LiveSession {
   async typed(text: string): Promise<{ ok: true }> {
     if (!this.open) throw new HttpError(404, 'not_found', 'this live session is closing');
     this.touch();
+    this.quietUntil = 0;
     this.ledger.add({ speaker: 'typed', text, startMs: null, endMs: null, at: this.now() });
+    this.history.add('typed', text);
     const note = `The caller typed "${clip(text, TYPED_NOTE_MAX)}". Reply aloud now.`;
     const conn = this.o.link.connection();
     if (!conn?.attached || this.outbox.length) { this.put({ kind: 'note', text: note, delegationId: null, turn: null }); return { ok: true }; }
@@ -284,7 +440,7 @@ export class LiveSession {
     return { ok: true };
   }
 
-  // ---- to the voice model: in order, held back while its socket is down ----
+  // ---- to the voice model: in order, held back while its socket is down and, if it is to be spoken, while the user speaks ----
 
   private put(x: Outgoing): void {
     if (!this.open) return;
@@ -294,10 +450,14 @@ export class LiveSession {
 
   private pump(): void {
     const conn = this.o.link.connection();
-    while (this.outbox.length && conn?.attached) {
-      const { kind, text, delegationId } = this.outbox.shift()!;
-      // Not awaited: the socket keeps the order, and waiting for each reply would only delay the speech.
-      (async () => conn[kind](text, delegationId))().catch((e) => this.log('live.append', { kind, ok: false, error: message(e) }));
+    if (conn?.attached) {
+      const held = this.floorTaken() > 0 ? this.outbox.filter((x) => x.kind === 'say') : [];
+      const ready = this.outbox.filter((x) => !held.includes(x));
+      this.outbox = held;
+      for (const { kind, text, delegationId } of ready) {
+        // Not awaited: the socket keeps the order, and waiting for each reply would only delay the speech.
+        (async () => conn[kind](text, delegationId))().catch((e) => this.log('live.append', { kind, ok: false, error: message(e) }));
+      }
     }
     if (!this.outbox.length || this.outboxTimer) return;
     this.outboxTimer = later(OUTBOX_RETRY_MS, () => { this.outboxTimer = null; this.pump(); });
@@ -339,11 +499,16 @@ export class LiveSession {
   private shut(): void {
     if (!this.open) return;
     this.open = false;
-    for (const t of [this.silenceTimer, this.maxTimer, this.outboxTimer]) if (t) clearTimeout(t);
+    for (const t of [this.silenceTimer, this.maxTimer, this.outboxTimer, this.hushTimer]) if (t) clearTimeout(t);
     this.captions.stop();
     this.outbox = [];
-    if (this.turn) this.dropTurn(this.turn);
+    if (this.next) this.dropTurn(this.next);
+    if (this.turn) {
+      this.ledger.restore(this.turn.entries);      // asked, never answered: the next session asks again
+      this.dropTurn(this.turn);
+    }
     this.o.lease.release();
+    this.o.onGone({ at: this.now(), turns: this.turnCount, history: this.history.lines(), pending: this.ledger.pending(), tasks: this.tasks });
   }
 
   private sendClosed(reason: string): void {
@@ -351,7 +516,7 @@ export class LiveSession {
     this.send({ kind: 'closed', reason, ...this.o.meter.known() });
     this.closedSent = true;
     this.state = 'closed';
-    this.o.onGone();
+    this.o.onClosed();
   }
 
   // ---- silence ----
@@ -361,7 +526,7 @@ export class LiveSession {
   private armSilence(): void {
     const limit = this.o.deps.settings.silenceCloseSec * 1000;
     const check = (): void => {
-      if (this.turn || this.spawning || this.tasks.some((t) => t.outcome === null)) this.touch();
+      if (this.turn || this.spawning || this.tasks.some((t, i) => i >= this.earlierTasks && t.outcome === null)) this.touch();
       const left = this.activeAt + limit - this.now();
       if (left <= 0) void this.close('silence');
       else this.silenceTimer = later(left, check);

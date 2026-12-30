@@ -4,6 +4,7 @@
 
     <!-- State band -->
     <string name="live_connecting">Connecting</string>
+    <string name="live_reconnecting">Reconnecting</string>
     <string name="live_listening">Listening</string>
     <string name="live_hearing_you">Hearing you</string>
     <string name="live_speaking">LISA is speaking</string>
@@ -15,6 +16,7 @@
 
     <!-- Line under the state band -->
     <string name="live_hint_connecting">A short tone tells you when to talk.</string>
+    <string name="live_hint_reconnecting">The line dropped. Go on after the tone.</string>
     <string name="live_hint_open">Your microphone is open.</string>
     <string name="live_hint_interrupt">Talk any time to interrupt.</string>
     <string name="live_hint_muted">LISA cannot hear you.</string>
