@@ -8,7 +8,7 @@ import { linkedWorktreeRoot } from './git';
 import { store } from './store';
 import { Conversation } from '../shared/types';
 import type { JobStateJson } from '../shared/remote';
-import { effectiveState, deriveDescription, reconcileLiveState, deriveLiveDescription } from './derive-state';
+import { effectiveState, deriveDescription, reconcileLiveState, deriveLiveDescription, isLaunching } from './derive-state';
 import { getRemoteHosts } from './remote/remote-hosts';
 import { buildHostRowIndexes, droppedWatchHosts, hostOf, LOCAL_HOST, lookupRow, parseReapKey, planRemoteWatch, reapKey, remoteHostsOf, type HostRows } from './poller-remote';
 import * as perf from './perf';
@@ -578,6 +578,8 @@ async function fallbackTickImpl(): Promise<void> {
         const merged = applyJobToConversation(next);
         if (merged.changed) { next = merged.next; changed = true; }
       }
+    } else if (isLaunching(c, Date.now())) {
+      // Its launch has not returned yet; dispatchClaudeInto writes the outcome.
     } else if (ACTIVE_STATES.has((c.state || '').toLowerCase())) {
       // Daemonless (forked) conversation whose interactive process is gone —
       // the user closed the terminal, or it was killed mid-turn. There is no

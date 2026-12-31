@@ -1,5 +1,6 @@
 import { v4 as uuid } from 'uuid';
 import type { RoutineScheduler, RoutineSchedulerDeps } from './routines-api';
+import { LAUNCH_WINDOW_MS } from './derive-state';
 import { occurrencesBetween, routineFloorMs } from '../shared/routine-schedule';
 import {
   CATCHUP_LOOKBACK_MS,
@@ -21,7 +22,7 @@ const ON_TIME_MS = 90_000;
 const CONV_GRACE_MS = 60_000;
 const QUIET_MIN_AGE_MS = 2 * 60_000;
 const QUIET_TICKS = 3;
-const SPAWN_HANG_MS = 2 * 60_000;
+const SPAWN_HANG_MS = LAUNCH_WINDOW_MS;
 // After a restart the poller needs a beat to replace the chat's stale 'failed' state.
 const RESTART_GRACE_MS = 60_000;
 /** A chat's peersflow MCP server says hello over the bridge within seconds of starting; two minutes of silence means it never came up. */

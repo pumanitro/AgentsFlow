@@ -12,6 +12,16 @@ import { forkBackgroundArgs, type ForkBackgroundOpts } from './fork-background';
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 
+// How long `claude --bg` may take to answer. It normally takes about a second,
+// but a busy Mac has needed 14.5 s and more: at the old 15 s limit a weekly
+// routine was killed while it was still starting (2026-12-31).
+const LAUNCH_TIMEOUT_MS = Number(process.env.AGENTSFLOW_LAUNCH_TIMEOUT_MS) || 60_000;
+// After a timeout, how long to look for a session the launch may have started anyway.
+const LAUNCH_LOOKUP_MS = Number(process.env.AGENTSFLOW_LAUNCH_LOOKUP_MS) || 10_000;
+
+const launchTimedOutMessage = (tries = 1) =>
+  `Launch timed out: claude did not start within ${Math.ceil(LAUNCH_TIMEOUT_MS / 1000)} s${tries > 1 ? ' (tried twice)' : ''}`;
+
 export interface ClaudeAgentJsonRow {
   pid: number;
   cwd: string;
@@ -438,11 +448,29 @@ export async function dispatchBackground(opts: {
     promptChars: opts.prompt.length,
     providerEnvKeys: providerEnvKeys(providerEnv),
   });
-  const { code, stdout, stderr } = await runCmd(args, { cwd: opts.cwd, timeoutMs: 15000, extraEnv: providerEnv });
+  const first = await launchOnce(args, opts.cwd, providerEnv);
+  if (first.daemonShort || !first.timedOut) return first;
+  // Timed out. The session may have started even though the answer never came,
+  // and only its own config path proves which job is ours. Without one, a second
+  // launch could run the same prompt twice, so stop here.
+  if (!opts.mcpConfigPath) return { ...first, raw: launchTimedOutMessage() };
+  const started = await findStartedJob(opts.mcpConfigPath);
+  if (started) return { ...first, daemonShort: started };
+  console.warn('[agentsflow][dispatch] launch timed out and started nothing — trying once more', { cwd: opts.cwd });
+  const second = await launchOnce(args, opts.cwd, providerEnv);
+  if (second.daemonShort || !second.timedOut) return second;
+  return { ...second, daemonShort: await findStartedJob(opts.mcpConfigPath), raw: launchTimedOutMessage(2) };
+}
+
+interface LaunchResult { daemonShort: string | null; raw: string; code: number | null; timedOut: boolean }
+
+async function launchOnce(args: string[], cwd: string, providerEnv: Record<string, string>): Promise<LaunchResult> {
+  const { code, stdout, stderr, timedOut } = await runCmd(args, { cwd, timeoutMs: LAUNCH_TIMEOUT_MS, extraEnv: providerEnv });
   const cleanStdout = stripAnsi(stdout);
   const cleanStderr = stripAnsi(stderr);
   console.log('[agentsflow][dispatch] result', {
     code,
+    timedOut,
     stdoutLen: stdout.length,
     stderrLen: stderr.length,
     stdoutSample: cleanStdout.slice(0, 300),
@@ -453,7 +481,29 @@ export async function dispatchBackground(opts: {
   if (!m) {
     console.error('[agentsflow][dispatch] could not parse daemonShort from output. raw:', combined);
   }
-  return { daemonShort: m ? m[1] : null, raw: combined, code };
+  return { daemonShort: m ? m[1] : null, raw: combined, code, timedOut };
+}
+
+/**
+ * The job a launch started, found by the MCP config path it was given: one file
+ * per conversation, and the CLI records the flags in the job's state.json.
+ */
+async function findStartedJob(mcpConfigPath: string): Promise<string | null> {
+  const root = path.join(os.homedir(), '.claude', 'jobs');
+  const deadline = Date.now() + LAUNCH_LOOKUP_MS;
+  for (;;) {
+    for (const short of await fs.promises.readdir(root).catch(() => [] as string[])) {
+      try {
+        const job = JSON.parse(await fs.promises.readFile(path.join(root, short, 'state.json'), 'utf8'));
+        if (Array.isArray(job.respawnFlags) && job.respawnFlags.includes(mcpConfigPath)) {
+          console.log('[agentsflow][dispatch] the timed-out launch did start its session', { daemonShort: short });
+          return short;
+        }
+      } catch { /* no state yet, or half-written: the next pass reads it again */ }
+    }
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
 }
 
 /**
@@ -491,8 +541,8 @@ export async function resumeBackground(opts: {
     promptChars: opts.prompt.length,
     providerEnvKeys: providerEnvKeys(providerEnv),
   });
-  const { code, stdout, stderr } = await runCmd(args, { cwd: opts.cwd, timeoutMs: 15000, extraEnv: providerEnv });
-  const combined = stripAnsi(stdout) + '\n' + stripAnsi(stderr);
+  const { code, stdout, stderr, timedOut } = await runCmd(args, { cwd: opts.cwd, timeoutMs: LAUNCH_TIMEOUT_MS, extraEnv: providerEnv });
+  const combined = (timedOut ? `${launchTimedOutMessage()}\n` : '') + stripAnsi(stdout) + '\n' + stripAnsi(stderr);
   const m = combined.match(/backgrounded\s*·\s*([0-9a-f]{6,12})/i);
   console.log('[agentsflow][dispatch] resume result', { code, daemonShort: m ? m[1] : null, sample: combined.trim().slice(0, 300) });
   return { daemonShort: m ? m[1] : null, raw: combined, code };
@@ -514,8 +564,8 @@ export async function forkBackground(opts: ForkBackgroundOpts): Promise<{ daemon
     promptChars: opts.prompt.length,
     providerEnvKeys: providerEnvKeys(providerEnv),
   });
-  const { code, stdout, stderr } = await runCmd(args, { cwd: opts.cwd, timeoutMs: 15000, extraEnv: providerEnv });
-  const combined = stripAnsi(stdout) + '\n' + stripAnsi(stderr);
+  const { code, stdout, stderr, timedOut } = await runCmd(args, { cwd: opts.cwd, timeoutMs: LAUNCH_TIMEOUT_MS, extraEnv: providerEnv });
+  const combined = (timedOut ? `${launchTimedOutMessage()}\n` : '') + stripAnsi(stdout) + '\n' + stripAnsi(stderr);
   const m = combined.match(/backgrounded\s*·\s*([0-9a-f]{6,12})/i);
   console.log('[agentsflow][dispatch] fork result', { code, daemonShort: m ? m[1] : null, sample: combined.trim().slice(0, 300) });
   return { daemonShort: m ? m[1] : null, raw: combined, code };

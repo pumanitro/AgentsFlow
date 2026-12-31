@@ -13,6 +13,20 @@ export type LiveAgentRow = Pick<ClaudeAgentJsonRow, 'state' | 'status' | 'waitin
 // any) belongs to a conversation.
 export type ConvIdentity = Pick<Conversation, 'sessionName' | 'daemonShort' | 'sessionId'>;
 
+/** Longer than the slowest launch: two 60 s tries plus the lookups around them (claude-cli.ts). */
+export const LAUNCH_WINDOW_MS = 4 * 60_000;
+
+/**
+ * True while a chat's first launch is still under way: no session yet, and the
+ * launcher will write the outcome itself. Its absence from the live listing
+ * says nothing, so the poller must not settle it as done (a green dot on a
+ * routine that has not started). The window bounds a launch the app quit on.
+ */
+export function isLaunching(c: Pick<Conversation, 'state' | 'sessionId' | 'daemonShort' | 'createdAt'>, nowMs: number): boolean {
+  if ((c.state || '').toLowerCase() !== 'starting' || c.sessionId || c.daemonShort) return false;
+  return nowMs - Date.parse(c.createdAt) < LAUNCH_WINDOW_MS;
+}
+
 /**
  * Find the live `claude agents --json` row for a conversation, if it's running.
  *

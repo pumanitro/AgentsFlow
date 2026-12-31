@@ -534,13 +534,13 @@ describe('scheduler rule 4: live run tracking', () => {
     assert.equal(h.store.getRun(runId)?.status, 'running');
   });
 
-  it('a spawn that never returns fails after 2 min as spawn did not return', async () => {
+  it('a spawn that never returns fails after 4 min as spawn did not return', async () => {
     const h = harness(at(10, 9, 0) + 1000, { spawn: () => new Promise(() => {}) });
     addRoutine(h);
     void h.sched.tick();                       // hangs on spawn forever
     await new Promise((r) => setImmediate(r));
     const h2 = createRoutineScheduler({ ...h.deps });   // a fresh pass, as the next interval would after a restart
-    h.setNow(at(10, 9, 3));
+    h.setNow(at(10, 9, 5));
     await h2.tick();
     const [r] = runsOf(h);
     assert.equal(r.status, 'failed');
@@ -659,7 +659,7 @@ describe('onRunEnded: the hook main raises its warning from', () => {
     });
     addRoutine(h);
     const run = await h.sched.runNow('r1');
-    h.setNow(at(10, 8, 3));
+    h.setNow(at(10, 8, 5));
     await h.sched.tick();
     assert.equal(h.store.getRun(run.id)?.error, 'spawn did not return');
     assert.equal(calls, 1);
