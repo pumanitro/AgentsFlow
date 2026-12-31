@@ -70,6 +70,18 @@ class EventCodecTest {
     }
 
     @Test
+    fun sendProgressDecodesWithAndWithoutTheOptionalFields() {
+        assertEquals(
+            ServerEvent.SendProgress("k1", SendOps.SPAWN, SendStages.FAILED, "c1", "no such folder"),
+            EventCodec.decode("""{"type":"send.progress","clientId":"k1","op":"spawn","stage":"failed","conversationId":"c1","error":"no such folder","at":"2026-12-28T10:00:00Z"}"""),
+        )
+        assertEquals(
+            ServerEvent.SendProgress("k1", SendOps.REPLY, SendStages.RECEIVED, null, null),
+            EventCodec.decode("""{"type":"send.progress","clientId":"k1","op":"reply","stage":"received","at":"2026-12-28T10:00:00Z"}"""),
+        )
+    }
+
+    @Test
     fun voiceLiveOfAnUnknownKindDecodesToUnknown() {
         val ev = live("""{"kind":"future","x":1}""")
         assertTrue("$ev", ev is ServerEvent.Unknown && ev.type == "voice.live")

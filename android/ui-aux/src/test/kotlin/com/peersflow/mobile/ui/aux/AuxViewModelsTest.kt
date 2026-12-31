@@ -135,7 +135,7 @@ class AuxViewModelsTest {
         assertEquals(WakeStatus.OFF, vm.state.value.wakeStatus)
 
         vm.setLiveConversation(ctx, false)
-        vm.setWakeOnBattery(ctx, true)
+        vm.setWakeOnBattery(ctx, false)
         assertEquals(WakeStatus.WAITING_FOR_POWER, vm.state.value.wakeStatus)
         status = WakeStatus.OFF
         vm.setWakeWord(ctx, false)
@@ -144,13 +144,20 @@ class AuxViewModelsTest {
         assertEquals(
             listOf(
                 VoicePrefs(liveConversation = false),
-                VoicePrefs(liveConversation = false, wakeOnBattery = true),
-                VoicePrefs(liveConversation = false, wakeOnBattery = true, wakeWord = false),
+                VoicePrefs(liveConversation = false, wakeOnBattery = false),
+                VoicePrefs(liveConversation = false, wakeOnBattery = false, wakeWord = false),
             ),
             synced,
         )
         assertEquals(synced.last(), vm.state.value.prefs)
         assertEquals(WakeStatus.OFF, vm.state.value.wakeStatus)
+    }
+
+    @Test fun hiLisaSetup_pointsAtTheFirstOpenStep() {
+        assertEquals(HiLisaSetup.Step.MIC, HiLisaSetup().next)
+        assertEquals(HiLisaSetup.Step.ASSISTANT, HiLisaSetup(mic = true, battery = true).next)
+        assertEquals(HiLisaSetup.Step.BATTERY, HiLisaSetup(mic = true, assistant = true).next)
+        assertNull(HiLisaSetup(mic = true, assistant = true, battery = true).next)
     }
 
     private class RecordingVoice : VoiceEngine {

@@ -8,12 +8,17 @@ import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConvStates
 import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationRepository
+import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.Delivery
+import com.peersflow.mobile.wire.DeliveryStage
+import com.peersflow.mobile.wire.ForkResult
 import com.peersflow.mobile.wire.ImageAttachment
 import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessageKinds
 import com.peersflow.mobile.wire.ModelCatalog
 import com.peersflow.mobile.wire.ModelOption
+import com.peersflow.mobile.wire.SendOps
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.Sources
@@ -21,13 +26,22 @@ import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.VoiceEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface RecordingState {
     data object Idle : RecordingState
@@ -36,26 +50,50 @@ sealed interface RecordingState {
     data class Error(val msg: String) : RecordingState
 }
 
-/** A short message under the chat; [actionLabel] set ⇒ the screen shows a button that calls `onToastAction()`. */
-data class Toast(val message: String, val actionLabel: String? = null, val id: Long = 0)
+/** A short message under the chat. */
+data class Toast(val message: String, val id: Long = 0)
 
 /** The one action the chat's top bar shows beside the menu. */
 enum class TopAction { STOP, DONE, REOPEN }
 
-/** A message the user just sent from the phone, shown until the chat transcript contains it. */
 /** A photo picked in the composer: the bytes to upload plus a small preview (an ImageBitmap; null in tests). */
 data class ComposerImage(val id: String, val attachment: ImageAttachment, val preview: androidx.compose.ui.graphics.ImageBitmap? = null)
 
 /** Most photos one message may carry (the Mac enforces the same cap). */
 const val MAX_COMPOSER_IMAGES = 6
 
-data class PendingMsg(val id: String, val text: String, val status: Status, val error: String? = null, val source: String = "phone",
-    val images: List<ComposerImage> = emptyList()) {
-    enum class Status { SENDING, SENT, QUEUED, FAILED }
+/**
+ * What the screen that started a chat knows about it. The chat opens before the Mac's own description of it is stored
+ * here, so it begins with this instead of an empty screen. Held for the one chat being opened, taken once.
+ */
+internal data class ChatHandoff(val conversationId: String, val delivery: Delivery, val agentName: String, val model: String?) {
+    fun detail() = ConversationDetail(
+        ConversationSummary(
+            id = conversationId, peerId = delivery.peerId.orEmpty(), peerName = agentName, title = delivery.text.trim().lineSequence().first().take(80),
+            state = ConvStates.STARTING, model = model, createdAt = "", updatedAt = "",
+        ),
+    )
+
+    companion object {
+        private val held = AtomicReference<ChatHandoff?>(null)
+        fun put(h: ChatHandoff) = held.set(h)
+        fun take(conversationId: String): ChatHandoff? = held.getAndSet(null)?.takeIf { it.conversationId == conversationId }
+    }
 }
 
+/** Something the Mac is busy with for this chat; the screen says so until it is over. */
+enum class ChatNotice { COPYING, STARTING_CHAT }
+
 data class ChatUiState(
-    val pending: List<PendingMsg> = emptyList(),
+    /** This phone's sends that the transcript does not show yet, oldest first. The repository owns them. */
+    val deliveries: List<Delivery> = emptyList(),
+    val notice: ChatNotice? = null,
+    /** Everything was read and the chat holds no message; until then the screen claims nothing. */
+    val emptyKnown: Boolean = false,
+    /** A chat to open now (a copy, or a new chat started from here); cleared by `consumeOpenChat()`. */
+    val openChat: String? = null,
+    /** For a copy: the title of the chat it was made from. */
+    val originalTitle: String? = null,
     val detail: ConversationDetail? = null,
     val messages: List<MessageEntry> = emptyList(),
     val connection: ConnectionState = ConnectionState.ONLINE,
@@ -64,6 +102,7 @@ data class ChatUiState(
     val composer: String = "",
     val attachments: List<ComposerImage> = emptyList(),
     val recording: RecordingState = RecordingState.Idle,
+    /** A new chat is being sent: the composer offers no second Send. */
     val sending: Boolean = false,
     val toast: Toast? = null,
     val showThinking: Boolean = false,
@@ -121,7 +160,11 @@ class ChatViewModel(
     private val confirmSeconds: Int = 3,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(ChatUiState(connection = status.state.value))
+    private val _state = MutableStateFlow(
+        ChatHandoff.take(id).let { h ->
+            ChatUiState(connection = status.state.value, detail = h?.detail(), deliveries = listOfNotNull(h?.delivery))
+        },
+    )
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var listenHandle: ListenHandle? = null
@@ -131,17 +174,28 @@ class ChatViewModel(
     private var toastSeq = 0L
     private var olderPossible = true
 
+    private val detailRead = MutableStateFlow(false)
+    private val feedRead = MutableStateFlow(false)
 
-    /** Text waiting for the "Start a new chat" toast action. */
-    private var pendingNewChatText: String? = null
+    /** "Start a new chat" under way: the new send, and the failed one it replaces. */
+    private class Restart(val clientId: String, val replaces: String)
+    private var restart: Restart? = null
 
     init {
         repo.open(id)
         viewModelScope.launch {
             var skillsFor: String? = null
-            repo.detail(id).collect { d ->
-                _state.update { it.copy(detail = d) }
-                val peer = d?.summary?.peerId
+            // A chat opened for the first time has no stored detail yet; its row in the list knows the title and the model.
+            combine(repo.detail(id), repo.summaries()) { d, all ->
+                if (d != null) detailRead.value = true
+                val best = d ?: all.firstOrNull { it.id == id }?.let { ConversationDetail(it) }
+                val original = best?.summary?.forkOf?.let { from -> all.firstOrNull { it.id == from }?.title }?.ifBlank { null }
+                    ?: best?.summary?.title?.replace(COPY_PREFIX, "")
+                best to original
+            }.distinctUntilChanged().collect { (d, original) ->
+                if (d == null) return@collect   // nothing known yet: keep what was handed over
+                _state.update { it.copy(detail = d, originalTitle = original) }
+                val peer = d.summary.peerId.ifEmpty { null }
                 if (peer != null && peer != skillsFor) {
                     skillsFor = peer
                     launch {
@@ -156,17 +210,25 @@ class ChatViewModel(
             if (list.isNotEmpty()) _state.update { it.copy(models = list) }
         }
         viewModelScope.launch {
-            repo.messages(id).collect { list ->
+            // Read together: a handed-over message stays until the chat's own list can replace it.
+            combine(repo.messages(id), repo.deliveries()) { list, all -> list to all }.collect { (list, all) ->
                 val sorted = list.sortedBy { it.at }
-                // A pending bubble disappears once the real message is in the transcript.
-                val userTexts = sorted.filter { m -> m.kind == "user.text" }.map { m -> m.text.trim().replace(Regex("\\s+"), " ") }.toSet()
-                _state.update { st ->
-                    st.copy(
-                        messages = sorted, hasOlder = olderPossible && sorted.isNotEmpty(),
-                        pending = st.pending.filterNot { p -> p.status != PendingMsg.Status.FAILED && landed(p, userTexts) },
-                    )
+                _state.update {
+                    it.copy(messages = sorted, hasOlder = olderPossible && sorted.isNotEmpty(), deliveries = all.filter { d -> d.conversationId == id })
                 }
+                feedRead.value = true
+                // The Mac names a new chat within a second, long before the call that starts it returns.
+                val started = all.firstOrNull { d -> d.clientId == restart?.clientId && d.stage != DeliveryStage.FAILED }
+                started?.conversationId?.let { openRestarted(it, started) }
             }
+        }
+        viewModelScope.launch {
+            // Away from the Mac the stored state is all there is. Otherwise its first page follows the detail: give it a moment.
+            combine(detailRead, feedRead, status.state) { detail, feed, c -> feed && (detail || c != ConnectionState.ONLINE) }
+                .distinctUntilChanged().collectLatest { read ->
+                    if (read) delay(EMPTY_AFTER_MS)
+                    _state.update { it.copy(emptyKnown = read) }
+                }
         }
         viewModelScope.launch { status.state.collect { c -> _state.update { it.copy(connection = c) } } }
     }
@@ -187,7 +249,7 @@ class ChatViewModel(
         if (text.isEmpty() && images.isEmpty()) return
         viewModelScope.launch {
             if (!gate.confirm("Send to the chat")) return@launch
-            sendPending(text, Sources.PHONE, images = images)
+            deliver(text, Sources.PHONE, images)
         }
     }
 
@@ -201,74 +263,61 @@ class ChatViewModel(
 
     fun imageError(message: String) = toast(message)
 
-    // The message appears in the chat at once with a status (sending → sent / waiting for Mac / failed),
-    // and the composer clears straight away.
-    private suspend fun sendPending(text: String, source: String, reuseId: String? = null, images: List<ComposerImage> = emptyList()) {
-        val pid = reuseId ?: java.util.UUID.randomUUID().toString()
+    // The composer clears at once: the repository shows the message as a delivery until the chat has it.
+    private suspend fun deliver(text: String, source: String, images: List<ComposerImage> = emptyList()) {
+        val clientId = UUID.randomUUID().toString()
+        val sentIds = images.map { it.id }.toSet()
         _state.update { s ->
-            val others = s.pending.filterNot { it.id == pid }
-            val sentIds = images.map { it.id }.toSet()
-            s.copy(pending = others + PendingMsg(pid, text, PendingMsg.Status.SENDING, source = source, images = images),
-                composer = if (s.composer.trim() == text) "" else s.composer,
-                attachments = s.attachments.filterNot { it.id in sentIds })
+            s.copy(composer = if (s.composer.trim() == text) "" else s.composer, attachments = s.attachments.filterNot { it.id in sentIds })
         }
-        val r = safe { repo.send(id, text, source, images.map { it.attachment }) }
-        val status = when (r) {
-            is SendResult.Sent, SendResult.Duplicate -> PendingMsg.Status.SENT
-            is SendResult.Queued -> PendingMsg.Status.QUEUED
-            is SendResult.Failed -> PendingMsg.Status.FAILED
+        val r = finishing { repo.send(id, text, source, images.map { it.attachment }, clientId) }
+        // A failed delivery says so in its own bubble. Refused before it became one: give the message back.
+        if (r is SendResult.Failed && deliveryNow(clientId) == null) {
+            _state.update { s ->
+                s.copy(composer = s.composer.ifBlank { text }, attachments = (images + s.attachments).distinctBy { it.id }.take(MAX_COMPOSER_IMAGES))
+            }
+            toast(r.message.ifBlank { "Could not send" })
         }
-        val err = (r as? SendResult.Failed)?.message
-        _state.update { s -> s.copy(pending = s.pending.map { if (it.id == pid) it.copy(status = status, error = err) else it }) }
-        if (r is SendResult.Failed && r.notRunning) handleSend(r, text)
     }
 
-    fun retryPending(pid: String) {
-        val p = _state.value.pending.firstOrNull { it.id == pid } ?: return
-        viewModelScope.launch { sendPending(p.text, p.source, reuseId = pid, images = p.images) }
+    private suspend fun deliveryNow(clientId: String): Delivery? = repo.deliveries().firstOrNull()?.firstOrNull { it.clientId == clientId }
+
+    fun retryDelivery(clientId: String) {
+        viewModelScope.launch {
+            val r = finishing { repo.retryDelivery(clientId) }
+            // A new failure shows in the bubble; only a retry that could not even run needs its own words.
+            if (r is SendResult.Failed && deliveryNow(clientId)?.error != r.message) toast(r.message.ifBlank { "Could not send" })
+        }
     }
 
-    fun deletePending(pid: String) = _state.update { s -> s.copy(pending = s.pending.filterNot { it.id == pid }) }
+    fun deleteDelivery(clientId: String) {
+        viewModelScope.launch { repo.dismissDelivery(clientId) }
+    }
 
     private fun sendVoice(text: String) {
-        viewModelScope.launch { sendPending(text, Sources.VOICE) }
+        viewModelScope.launch { deliver(text, Sources.VOICE) }
     }
 
-    private fun handleSend(r: SendResult, text: String) {
-        _state.update { s ->
-            val clear = r is SendResult.Sent || r is SendResult.Queued || r is SendResult.Duplicate
-            s.copy(sending = false, composer = if (clear && s.composer.trim() == text) "" else s.composer)
-        }
-        when (r) {
-            is SendResult.Sent -> toast(if (r.via == "open-chat") "Sent (through the open chat)" else "Sent")
-            is SendResult.Queued -> toast(QUEUED)
-            SendResult.Duplicate -> toast("Already sent")
-            is SendResult.Failed -> if (r.notRunning) {
-                pendingNewChatText = text
-                // keep the text so the user can still edit it
-                _state.update { if (it.composer.isBlank()) it.copy(composer = text) else it }
-                toast(r.message.ifBlank { "This chat is not running on the Mac" }, START_NEW_CHAT)
-            } else {
-                _state.update { if (it.composer.isBlank()) it.copy(composer = text) else it }
-                toast(r.message.ifBlank { "Could not send" })
-            }
-        }
-    }
-
-    /** The toast's button: today only "Start a new chat" with the text that could not be delivered. */
-    fun onToastAction() {
-        val text = pendingNewChatText ?: return
-        pendingNewChatText = null
-        val peerId = _state.value.detail?.summary?.peerId
-        _state.update { it.copy(toast = null) }
-        if (peerId == null) {
-            toast("Unknown peer — cannot start a new chat")
-            return
-        }
+    /** The chat does not run any more: send the failed message as the first one of a new chat with the same agent. */
+    fun startNewChat(clientId: String) {
+        val failed = _state.value.deliveries.firstOrNull { it.clientId == clientId } ?: return
+        val peerId = _state.value.detail?.summary?.peerId ?: failed.peerId ?: return
+        if (_state.value.notice != null) return
+        val mine = Restart(UUID.randomUUID().toString(), replaces = clientId)
+        restart = mine
+        _state.update { it.copy(notice = ChatNotice.STARTING_CHAT) }
         viewModelScope.launch {
-            _state.update { it.copy(sending = true) }
-            val r = safe { repo.startChat(peerId, text, "chat", null, Sources.PHONE) }
-            _state.update { s -> s.copy(sending = false, composer = if (r is SendResult.Failed) s.composer else "") }
+            val r = finishing { repo.startChat(peerId, failed.text, "chat", null, Sources.PHONE, null, mine.clientId) }
+            if (restart !== mine) return@launch   // already opened
+            if (r is SendResult.Sent && r.conversationId != null) {
+                openRestarted(r.conversationId!!, deliveryNow(mine.clientId) ?: Delivery(mine.clientId, SendOps.SPAWN, null, peerId, failed.text,
+                    Sources.PHONE, DeliveryStage.DELIVERED, createdAt = System.currentTimeMillis()))
+                return@launch
+            }
+            restart = null
+            _state.update { it.copy(notice = null) }
+            // The failed message stays with its buttons; two copies of one failure would only confuse.
+            repo.dismissDelivery(if (r is SendResult.Failed) mine.clientId else mine.replaces)
             when (r) {
                 is SendResult.Sent, SendResult.Duplicate -> toast("Started a new chat")
                 is SendResult.Queued -> toast(QUEUED)
@@ -276,6 +325,27 @@ class ChatViewModel(
             }
         }
     }
+
+    private fun openRestarted(conversationId: String, sent: Delivery) {
+        val done = restart ?: return
+        restart = null
+        ChatHandoff.put(ChatHandoff(conversationId, sent.copy(conversationId = conversationId), _state.value.detail?.summary?.peerName.orEmpty(), null))
+        _state.update { it.copy(notice = null, openChat = conversationId) }
+        viewModelScope.launch { repo.dismissDelivery(done.replaces) }
+    }
+
+    /** Copies this chat on the Mac and opens the copy. */
+    fun fork() {
+        if (_state.value.notice != null) return
+        _state.update { it.copy(notice = ChatNotice.COPYING) }
+        viewModelScope.launch {
+            val r = safeFork(repo, id)
+            _state.update { it.copy(notice = null, openChat = (r as? ForkResult.Forked)?.conversationId ?: it.openChat) }
+            if (r is ForkResult.Failed) toast(r.message)
+        }
+    }
+
+    fun consumeOpenChat() = _state.update { it.copy(openChat = null) }
 
     fun dismissToast() = _state.update { it.copy(toast = null) }
 
@@ -353,7 +423,8 @@ class ChatViewModel(
         }
         listenHandle = handle
         endOfSpeechJob = viewModelScope.launch {
-            runCatching { handle.endOfSpeech.first() }.onSuccess { stopListening() }
+            withTimeoutOrNull(MAX_LISTEN_MS) { handle.endOfSpeech.firstOrNull() ?: awaitCancellation() }
+            stopListening()
         }
     }
 
@@ -421,17 +492,19 @@ class ChatViewModel(
         errorJob?.cancel()
         _state.update { it.copy(recording = RecordingState.Error(msg)) }
         errorJob = viewModelScope.launch {
-            delay(3_000)
-            _state.update { if (it.recording is RecordingState.Error) it.copy(recording = RecordingState.Idle) else it }
+            delay(RECORDING_ERROR_MS)
+            dismissRecordingError()
         }
     }
 
+    fun dismissRecordingError() = _state.update { if (it.recording is RecordingState.Error) it.copy(recording = RecordingState.Idle) else it }
+
     // ---- helpers ----
 
-    private fun toast(message: String, actionLabel: String? = null) {
-        if (actionLabel == null) pendingNewChatText = null
-        _state.update { it.copy(toast = Toast(message, actionLabel, ++toastSeq)) }
-    }
+    private fun toast(message: String) = _state.update { it.copy(toast = Toast(message, ++toastSeq)) }
+
+    /** Runs a send to its end even when the screen is left: the chat opens while the start is still running. */
+    private suspend fun finishing(call: suspend () -> SendResult): SendResult = safe { withContext(NonCancellable) { call() } }
 
     private suspend fun safe(call: suspend () -> SendResult): SendResult = try {
         call()
@@ -443,20 +516,24 @@ class ChatViewModel(
 
     companion object {
         const val QUEUED = "Queued — the Mac is off, it will be sent when it is back"
-        const val START_NEW_CHAT = "Start a new chat"
+        private const val EMPTY_AFTER_MS = 1_500L
+        private const val MAX_LISTEN_MS = 120_000L   // a tapped microphone must not stay open for good
+        /** The Mac numbers its copies: "V2 · Fix the parser". */
+        private val COPY_PREFIX = Regex("^V\\d+ · ")
     }
 }
 
-private fun norm(t: String) = t.trim().replace(Regex("\\s+"), " ")
+/** How long a recording error stays on screen; a tap closes it sooner. */
+internal const val RECORDING_ERROR_MS = 6_000L
 
-/**
- * Has this pending message reached the transcript? Plain text matches exactly; a message with
- * photos arrives as "[Image #1] <text>" plus a footer of paths, so match on that shape instead.
- */
-internal fun landed(p: PendingMsg, userTexts: Set<String>): Boolean {
-    val t = norm(p.text)
-    if (p.images.isEmpty()) return t in userTexts
-    val markers = (1..p.images.size).joinToString(" ") { "[Image #$it]" }
-    val head = if (t.isEmpty()) markers else "$markers $t"
-    return userTexts.any { it.startsWith(head) && "I attached" in it }
+/** The repository answers with a value; anything thrown on the way becomes one too. */
+internal suspend fun safeFork(repo: ConversationRepository, id: String): ForkResult {
+    val r = try {
+        repo.fork(id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        ForkResult.Failed(e.message.orEmpty())
+    }
+    return if (r is ForkResult.Failed && r.message.isBlank()) ForkResult.Failed("Could not copy the chat. Try again.") else r
 }

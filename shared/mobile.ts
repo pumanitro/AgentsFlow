@@ -22,6 +22,8 @@ export interface ConversationSummary {
   createdAt: string; unpinnedAt?: string; updatedAt: string;
   delegatedBy?: string; hasSession: boolean; host?: string;
   model?: string;                 // alias the chat was started with (`claude --model`); absent = the CLI default
+  forkOf?: string;                // id of the chat this one was copied from, when it is still in the list
+  pendingFork?: boolean;          // a copy not yet started on the Mac: it shows the original's messages, its first reply starts it
 }
 
 export interface JobQuestion { id: string; question: string; options: { label: string; description?: string }[] }
@@ -34,12 +36,16 @@ export interface JobSlice {
 }
 export interface ConversationDetail { summary: ConversationSummary; job: JobSlice | null }
 
-export type MessageKind = 'user.text' | 'assistant.text' | 'tool_use' | 'tool_result' | 'thinking' | 'subagent' | 'notice';
+export type MessageKind = 'user.text' | 'assistant.text' | 'tool_use' | 'tool_result' | 'thinking' | 'subagent' | 'notice' | 'machine';
+export type MachineType = 'teammate' | 'idle' | 'peer' | 'task' | 'command' | 'compact' | 'interrupt';
+/** A message a machine wrote into the chat: another agent, a background task, a local command, the harness. */
+export interface MachineInfo { type: MachineType; from?: string; summary: string; body?: string }
 export interface MessageEntry {
   id: string;                     // `${entry.uuid}:${partIndex}`
   kind: MessageKind; at: string;  // ISO timestamp of the entry ('' when absent)
   text: string;                   // tool_use: one-line summary e.g. "Bash: npm test"; tool_result: first 2 KB
   toolName?: string; toolUseId?: string; truncated?: boolean; source?: MessageSource; sidechain?: boolean;
+  machine?: MachineInfo;          // set when a machine wrote the message; `text` is then its one-line form
 }
 export interface MessagesPage { entries: MessageEntry[]; hasMore: boolean; cursor: number; end: number }
 // cursor = byte offset of the oldest entry returned (pass as ?before=); end = byte offset after the last complete line.
@@ -66,12 +72,16 @@ export interface PairingOffer {
 
 export interface ReplyRequest  { text: string; source: MessageSource; clientId: string }
 export interface AnswerRequest { questionId?: string; text: string; source?: MessageSource; clientId: string }
-export interface ReplyResponse { ok: boolean; via?: 'open-chat' | 'headless'; error?: string; duplicate?: boolean }
+export interface ReplyResponse { ok: boolean; via?: 'open-chat' | 'headless' | 'fork-start'; error?: string; duplicate?: boolean }
 export interface SpawnConversationRequest {
   peerId: string; prompt: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract;
   clientId: string; spokenAt?: string; source?: MessageSource;
 }
 export interface SpawnConversationResponse { conversationId: string; duplicate?: boolean }
+export interface ForkRequest { clientId: string }
+export interface ForkResponse { conversationId: string; title: string; reused?: boolean; duplicate?: boolean }
+export type SendOp = 'spawn' | 'reply' | 'answer';
+export type SendStage = 'received' | 'starting' | 'delivered' | 'failed';
 export interface VocabularyResponse { words: string[]; updatedAt: string }
 export interface MobileNotification { id: string; level: 'warn' | 'action'; title: string; body?: string; createdAt: string; conversationId?: string; peerName?: string }
 
@@ -85,6 +95,10 @@ export const MOBILE_CLAUDE_MODELS: ModelOption[] = [
   { id: '', label: 'Default' }, { id: 'fable', label: 'Fable' }, { id: 'opus', label: 'Opus' },
   { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' },
 ];
+
+// ---- the phone app's own updates (/api/v1/app/*) ----
+export interface AppRelease { available: boolean; versionCode: number; versionName: string; sizeBytes: number; sha256: string; builtAt: string }
+export interface AppTicketResponse { url: string; expiresAt: string }
 
 export type ApiErrorCode = 'bad_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'rate_limited' | 'paused' | 'unavailable';
 export interface ApiError { error: string; code: ApiErrorCode }
@@ -133,6 +147,7 @@ export type ServerEvent =
   | { type: 'pong'; serverTime: string }
   | { type: 'pinned.updated' }                                               // refetch GET /pinned
   | { type: 'voice.live'; sessionId: string; at: string; event: LiveVoiceEvent }   // only to the device that owns the session
+  | { type: 'send.progress'; clientId: string; op: SendOp; stage: SendStage; conversationId?: string; error?: string; at: string }   // only to the device that made the request
   | { type: 'error'; message: string };
 // Order after a hello: welcome → feed items with seq > lastSeq (oldest first) → conversations.updated.
 

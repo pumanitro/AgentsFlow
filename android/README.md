@@ -54,6 +54,25 @@ Status colours are `com.peersflow.mobile.wire.Palette` ARGB longs; UI modules wr
 
 Compose `Modifier.testTag("...")` values double as uiautomator resource-ids, because `MainActivity` and `HiLisaActivity` set `Modifier.semantics { testTagsAsResourceId = true }` on their root. Tags are snake_case and fixed by the plan, for example `pair_url`, `pair_code`, `pair_submit`, `home_list`, `home_fab`, `status_strip`, `chat_messages`, `chat_composer`, `chat_send`, `outcomes_list`, `settings_voice_peer`, `hilisa_partial`. Per-item tags append an id: `conv_row_<conversationId>`, `chat_msg_<entryId>`, `needs_chip_<i>`.
 
+| Where | Tags |
+|-------|------|
+| Messages of other agents and tools, folded | `machine_group_<firstLineId>`, `machine_line_<lineId>`, `machine_body_<lineId>` |
+| Tables, and the long-press sheet for cells and links | `md_table`, `md_cell_<row>_<col>` (row 0 is the header), `md_menu`, `md_menu_open_link`, `md_menu_copy_link`, `md_menu_copy_cell`, `md_menu_copy_row`, `md_menu_copy_table` |
+| A message on its way to the Mac | `delivery_<clientId>`, `delivery_stage`, `delivery_retry`, `delivery_delete`, `delivery_start_new` |
+| New chat while the agent starts | `newchat_progress`, `newchat_stage`, `newchat_retry`, `chat_starting` |
+| Fork | `chat_menu_fork`, `conv_menu`, `conv_menu_open`, `conv_menu_fork`, `chat_fork_banner`, `busy_strip` |
+| A newer app is ready | `home_update_hint`, `settings_update` |
+
+## Getting a build onto the phone
+
+```sh
+android/publish-apk.sh --abi arm64-v8a       # builds, then puts the APK in ~/.peersflow-mobile
+# restart Peers Flow (only when its own code changed too)
+node scripts/mobile-e2e/phone-app-link.js    # prints a download link and a QR code
+```
+
+Raise `versionCode` in `app/build.gradle.kts` first. The paired phone sees a newer version by itself: Home and Settings show "Version … is ready · tap to install". The link works on mobile data for 7 days; restarting Peers Flow replaces it, so print it after the restart. Install over the old app and the pairing stays.
+
 ## Run on the emulator
 
 ```sh

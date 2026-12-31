@@ -51,6 +51,7 @@ dependencies {
     implementation(libs.biometric)
     implementation(libs.appcompat)
     implementation(libs.core.ktx)
+    implementation(libs.activity.compose)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

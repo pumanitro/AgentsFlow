@@ -16,7 +16,7 @@ class NoKeyFallbackTest {
     private fun failingOnDevice() = object : SttProvider {
         override val id = "on-device"
         // What the phone did: Android reported no speech service, so start() failed.
-        override suspend fun start(config: SttConfig): SttSession = throw SttUnavailable("no speech recognizer on this device")
+        override suspend fun start(config: SttConfig): SttSession = throw noRecognizer()
     }
     private val keylessFile = object : SttProvider {
         override val id = "openai-file"
@@ -27,7 +27,7 @@ class NoKeyFallbackTest {
         val engine = VoiceEngineImpl(null, keylessFile, failingOnDevice(), null, null, { null }, { false }, backgroundScope)
         val h = engine.listen(SttConfig(), TestAudio.ListSource(emptyList())) {}
         try { h.finish(); fail("expected a failure") } catch (e: Exception) {
-            assertTrue("got: ${e.message}", e.message.orEmpty().contains("no speech recognizer"))
+            assertTrue("got: ${e.message}", e.message.orEmpty().contains("This phone has no speech recognition"))
         }
     }
 }

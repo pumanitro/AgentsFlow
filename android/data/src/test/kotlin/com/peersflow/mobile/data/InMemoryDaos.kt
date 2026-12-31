@@ -57,6 +57,8 @@ class MemMessageDao : MessageDao {
         }
         this.rows.value = cur
     }
+    override suspend fun ids(convId: String) = rows.value.filter { it.conversationId == convId }.map { it.id }
+    override suspend fun deleteIds(convId: String, ids: List<String>) { rows.value = rows.value.filterNot { it.conversationId == convId && it.id in ids } }
     override suspend fun deleteFor(convId: String) { rows.value = rows.value.filterNot { it.conversationId == convId } }
 }
 

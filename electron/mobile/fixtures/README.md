@@ -25,6 +25,25 @@ All content here is SYNTHETIC. No real transcript, job file or tailnet was copie
 20. `cost-state`: must be skipped.
 21. First 60 chars of line 8 with no newline: a half-written entry the readers must ignore (and not count in `end`).
 
+## machine-messages.json (24 cases)
+Input text and the expected `classifyUserText` result, shared with the Android tests. A verbatim copy of the contract: do not edit.
+
+## transcript-machine.jsonl (14 lines, ends with a newline)
+1. User prompt with STRING content: `user.text`.
+2. One user turn with three `<teammate-message>` blocks (idle with a result, plain text, bare idle): three `machine` entries, ids `m2:0`, `m2:0.1`, `m2:0.2`.
+3. `queued_command` attachment, human origin, STRING prompt (typed while the agent was busy): `user.text`.
+4. `queued_command`, human origin, ARRAY prompt with an image: `user.text` "match this picture\n[image]".
+5. `queued_command` from a memory observer (`unclassified`, `isMeta: true`): must be skipped.
+6. `queued_command` with a task notification: `notice` carrying `machine`.
+7. `queued_command` from a peer, cross-session markup: `machine`.
+8. `queued_command` from a peer, plain words: must be skipped (only machine results are kept).
+9. `attachment` of another type: must be skipped.
+10. Sidechain `queued_command`: must be skipped.
+11. User line with `isCompactSummary: true` and no telltale text: `machine` of type `compact`.
+12. Empty local command output: must be skipped.
+13. Interrupted turn: `machine` of type `interrupt`.
+14. Assistant text: `assistant.text`.
+
 ## Job state
 - `state-working.json`: working, active tempo, two in-flight tasks.
 - `state-blocked.json`: blocked tempo with `needs`, `suggestedReply` and one question with two options.

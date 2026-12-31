@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.peersflow.mobile.wire.VoiceHooks
 import com.peersflow.mobile.wire.WakeStatus
+import java.util.concurrent.atomic.AtomicInteger
 
 /** The one place that reads the phone's state for [WakePolicy], and starts or stops [WakeWordService] to match. */
 object WakeWordControl {
@@ -20,6 +21,12 @@ object WakeWordControl {
     internal const val HANDOVER_MS = 5_000L
 
     @Volatile private var handoverUntil = 0L
+
+    /** Recordings of this app that run right now. */
+    private val holds = AtomicInteger()
+
+    /** Longest wait for the wake word to close the microphone. */
+    private const val RELEASE_MS = 1_000L
 
     /** Call after any change of the switches, permissions or the assistant role. Safe to call at any time. */
     fun sync(ctx: Context) {
@@ -53,6 +60,22 @@ object WakeWordControl {
         handoverUntil = SystemClock.elapsedRealtime() + HANDOVER_MS
     }
 
+    /**
+     * This app is about to record ([hold]) or has finished. Waits until the wake word has closed the microphone, because a
+     * phone may refuse or silence a second recorder. Not for the main thread. Each true needs its false.
+     */
+    fun holdMic(ctx: Context, hold: Boolean) {
+        if (!hold) {
+            if (holds.decrementAndGet() == 0) sync(ctx)
+            return
+        }
+        holds.incrementAndGet()
+        val detector = WakeHost.detector ?: return
+        detector.stop()
+        val until = SystemClock.elapsedRealtime() + RELEASE_MS
+        while (detector.running.value && SystemClock.elapsedRealtime() < until) SystemClock.sleep(10)
+    }
+
     internal fun setEnabled(ctx: Context, on: Boolean) {
         val session = WakeHost.session ?: return
         session.updatePrefs { it.copy(wakeWord = on) }
@@ -76,7 +99,7 @@ object WakeWordControl {
             micBusy = audio?.activeRecordingConfigurations.orEmpty().any {
                 it.clientAudioSessionId != MicWakeAudioSource.lastSession && it.clientAudioSource != SOURCE_HOTWORD
             },
-            handingOver = SystemClock.elapsedRealtime() < handoverUntil,
+            handingOver = holds.get() > 0 || SystemClock.elapsedRealtime() < handoverUntil,
         )
     }
 

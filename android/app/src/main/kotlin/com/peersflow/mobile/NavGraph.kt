@@ -14,6 +14,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -26,6 +28,7 @@ import com.peersflow.mobile.glue.requestAssistantRole
 import com.peersflow.mobile.services.Notifier
 import com.peersflow.mobile.services.ConnectionServiceControl
 import com.peersflow.mobile.services.VoiceEntry
+import com.peersflow.mobile.ui.aux.HiLisaSetup
 import com.peersflow.mobile.ui.aux.OutcomesScreen
 import com.peersflow.mobile.ui.aux.OutcomesViewModel
 import com.peersflow.mobile.ui.aux.PairingScreen
@@ -38,6 +41,8 @@ import com.peersflow.mobile.ui.main.HomeScreen
 import com.peersflow.mobile.ui.main.HomeViewModel
 import com.peersflow.mobile.ui.main.NewChatScreen
 import com.peersflow.mobile.ui.main.NewChatViewModel
+import com.peersflow.mobile.wire.AppHooks
+import com.peersflow.mobile.wire.isNewerThan
 
 private fun granted(ctx: Context, permission: String) =
     ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
@@ -127,6 +132,13 @@ fun NavGraph(
             )
         }
         composable("home") {
+            var setupHint by remember { mutableStateOf(false) }
+            LifecycleResumeEffect(Unit) { // the answer changes in Android's own settings, while this screen is covered
+                setupHint = AppGraph.session.prefs.value.wakeWord && HiLisaSetup.read(ctx, isAssistantRoleHeld(ctx)).next != null
+                onPauseOrDispose { }
+            }
+            val updater = remember { AppHooks.updater } // set once, before any screen
+            val release = updater?.release?.collectAsStateWithLifecycle()?.value
             HomeScreen(
                 vm = viewModel {
                     HomeViewModel(AppGraph.repo, AppGraph.status, AppGraph.outbox, AppGraph.outcomes, lastFlush = AppGraph.lastFlush)
@@ -136,6 +148,9 @@ fun NavGraph(
                 onOutcomes = { nav.navigate("outcomes") },
                 onSettings = { nav.navigate("settings") },
                 onNewChat = { nav.navigate(newChatRoute(null, null)) },
+                setupHint = setupHint,
+                updateVersion = release?.takeIf { it.isNewerThan(updater.installedVersionCode) }?.versionName,
+                onUpdate = { updater?.install(ctx) },
             )
         }
         composable("chat/{id}") { entry ->
@@ -156,6 +171,7 @@ fun NavGraph(
                 },
                 onBack = { nav.popBackStack() },
                 onNewChat = { peer, model -> nav.navigate(newChatRoute(peer, model)) },
+                onOpenChat = { id -> nav.navigate("chat/$id") { popUpTo("home"); launchSingleTop = true } },
             )
         }
         composable(

@@ -1,5 +1,6 @@
 package com.peersflow.mobile.ui.main
 
+import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -101,6 +103,7 @@ internal class ComposerActions(
     val onAddImages: (List<ComposerImage>) -> Unit = {},
     val onRemoveImage: (String) -> Unit = {},
     val onImageError: (String) -> Unit = {},
+    val onDismissRecordingError: () -> Unit = {},
 )
 
 /**
@@ -396,19 +399,28 @@ private fun RecordingLine(rec: RecordingState, actions: ComposerActions) {
             rec.msg,
             color = UiColors.err,
             fontSize = 13.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.Medium,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth()
+                .clickable(onClickLabel = stringResource(R.string.recording_error_dismiss), onClick = actions.onDismissRecordingError)
+                .heightIn(min = 48.dp).wrapContentHeight().padding(horizontal = 16.dp, vertical = 6.dp),
         )
     }
 }
 
-/** Press-and-hold: down starts listening, release stops and transcribes, a cancelled gesture drops it. */
+/** A press shorter than this is a tap, not a hold. */
+private const val TAP_MS = 400L
+
+/** Hold and talk, or tap, talk and tap again (a pause ends it too). A gesture that slides away drops the recording. */
 @Composable
 private fun MicButton(rec: RecordingState, actions: ComposerActions) {
     val down by rememberUpdatedState(actions.onMicDown)
     val up by rememberUpdatedState(actions.onMicUp)
     val cancel by rememberUpdatedState(actions.onMicCancel)
     val listening = rec is RecordingState.Listening
+    val wasListening by rememberUpdatedState(listening)
     val scale = if (listening) {
         val t = rememberInfiniteTransition(label = "mic")
         val s by t.animateFloat(1f, 1.18f, infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "micScale")
@@ -424,8 +436,17 @@ private fun MicButton(rec: RecordingState, actions: ComposerActions) {
             .semantics { contentDescription = label }
             .pointerInput(Unit) {
                 detectTapGestures(onPress = {
+                    if (wasListening) { // the second tap
+                        if (tryAwaitRelease()) up()
+                        return@detectTapGestures
+                    }
+                    val since = SystemClock.uptimeMillis()
                     down()
-                    if (tryAwaitRelease()) up() else cancel()
+                    when {
+                        !tryAwaitRelease() -> cancel()
+                        SystemClock.uptimeMillis() - since >= TAP_MS -> up()
+                        // a tap: keep listening
+                    }
                 })
             },
         contentAlignment = Alignment.Center,
@@ -458,5 +479,15 @@ private fun ComposerTypingPreview() = UiMainTheme {
         PreviewData.noActions,
         FocusRequester(),
         info = { Text("Model: Opus", color = UiColors.muted, fontSize = 12.sp) },
+    )
+}
+
+@Preview(widthDp = 360)
+@Composable
+private fun ComposerRecordingErrorPreview() = UiMainTheme {
+    Composer(
+        PreviewData.chatState.copy(recording = RecordingState.Error("The microphone did not start. Close other apps that record, then try again.")),
+        PreviewData.noActions,
+        FocusRequester(),
     )
 }

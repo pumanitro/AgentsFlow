@@ -3,6 +3,7 @@ package com.peersflow.mobile.wire
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 
 sealed interface ApiResult<out T> {
   data class Ok<T>(val value: T) : ApiResult<T>
@@ -13,7 +14,7 @@ data class Session(val baseUrl: String, val token: String, val deviceId: String,
 data class VoicePrefs(val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false, val speakAlways: Boolean = true,
   val quietFrom: Int? = null, val quietTo: Int? = null, val ttsVoice: String = "marin", val liveStt: Boolean = true,
   val chatModel: String = "",     // model alias last picked for a new chat on this phone; "" = Default
-  val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = false)
+  val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = true)
 
 interface ApiClient {
   /** Speech key from the Mac (null when none is set there). */
@@ -39,6 +40,12 @@ interface ApiClient {
   suspend fun done(id: String): ApiResult<Unit>
   suspend fun reopen(id: String): ApiResult<Unit>
   suspend fun spawn(req: SpawnConversationRequest): ApiResult<SpawnConversationResponse>
+  /** Copy a chat (POST /conversations/{id}/fork); the copy starts on the Mac with its first message. */
+  suspend fun fork(id: String, req: ForkRequest): ApiResult<ForkResponse> = ApiResult.Err("unsupported", "forking is not supported")
+  /** The phone app build the Mac offers (GET /app/latest). */
+  suspend fun appLatest(): ApiResult<AppRelease> = ApiResult.Err("unsupported", "app updates not available")
+  /** A short-lived download link for that build (POST /app/ticket). */
+  suspend fun appTicket(): ApiResult<AppTicketResponse> = ApiResult.Err("unsupported", "app updates not available")
   suspend fun outcomes(afterSeq: Long): ApiResult<List<FeedItem>>
   suspend fun vocabulary(): ApiResult<VocabularyResponse>
   suspend fun notifications(): ApiResult<List<MobileNotification>>
@@ -90,6 +97,14 @@ sealed interface SendResult {
   object Duplicate : SendResult
   data class Failed(val message: String, val notRunning: Boolean = false) : SendResult
 }
+enum class DeliveryStage { SENDING, RECEIVED, DELIVERED, QUEUED, FAILED }
+/** One send of this phone that its chat does not show yet. [starting]: the Mac is launching the agent for it. */
+data class Delivery(val clientId: String, val op: String, val conversationId: String?, val peerId: String?, val text: String, val source: String,
+  val stage: DeliveryStage, val starting: Boolean = false, val error: String? = null, val notRunning: Boolean = false, val createdAt: Long, val imageCount: Int = 0)
+sealed interface ForkResult {
+  data class Forked(val conversationId: String, val title: String, val reused: Boolean) : ForkResult
+  data class Failed(val message: String) : ForkResult
+}
 interface ConversationRepository {
   /** The desktop pinned list + History; null until first loaded. */
   fun pinnedList(): kotlinx.coroutines.flow.Flow<PinnedListResponse?> = kotlinx.coroutines.flow.flowOf(null)
@@ -116,6 +131,14 @@ interface ConversationRepository {
   /** [startChat] with the model for the new chat (null or "" = the Mac's default model). */
   suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?): SendResult =
     startChat(peerId, prompt, kind, spokenAt, source)
+  /** Sends the chats do not show yet, oldest first. Only calls that pass a `clientId` appear here. */
+  fun deliveries(): Flow<List<Delivery>> = flowOf(emptyList())
+  suspend fun send(id: String, text: String, source: String, images: List<ImageAttachment>, clientId: String): SendResult = send(id, text, source, images)
+  suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String): SendResult =
+    startChat(peerId, prompt, kind, spokenAt, source, model)
+  suspend fun retryDelivery(clientId: String): SendResult = SendResult.Failed("retry is not supported")   // same clientId again: the Mac de-duplicates
+  suspend fun dismissDelivery(clientId: String) {}                                                        // also removes its outbox item
+  suspend fun fork(id: String): ForkResult = ForkResult.Failed("forking is not supported")
 }
 interface OutcomesRepository {
   fun feed(): Flow<List<FeedItem>>
@@ -207,5 +230,15 @@ object VoiceHooks {
   @Volatile var classicIntent: ((ctx: android.content.Context, source: String, notice: String?) -> android.content.Intent)? = null
   @Volatile var showAssistant: ((source: String) -> Boolean)? = null     // false when the app is not the active assistant
   @Volatile var syncWake: ((ctx: android.content.Context) -> Unit)? = null
+  @Volatile var holdMic: ((hold: Boolean) -> Unit)? = null               // true: "Hi Lisa" lets go of the microphone (waits for it, not on the main thread); false: it may listen again
   @Volatile var wakeStatus: ((ctx: android.content.Context) -> WakeStatus)? = null
 }
+
+/** The phone app's own updates. Implemented in :app, set once in AppGraph.init. */
+interface AppUpdater {
+  val release: StateFlow<AppRelease?>          // what the Mac offers; null = not asked yet
+  val installedVersionCode: Int
+  fun refresh()                                // asks the Mac again, at most once a minute
+  fun install(ctx: android.content.Context)    // asks for a download link and opens it in the browser
+}
+object AppHooks { @Volatile var updater: AppUpdater? = null }

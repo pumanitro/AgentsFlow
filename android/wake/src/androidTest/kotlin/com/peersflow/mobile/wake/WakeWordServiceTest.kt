@@ -120,7 +120,7 @@ class WakeWordServiceTest {
 
     private class MemoryStore : SessionStore {
         override val session = MutableStateFlow<Session?>(Session("http://127.0.0.1", "test", "test", emptyList(), "test", null, 0))
-        override val prefs = MutableStateFlow(VoicePrefs())
+        override val prefs = MutableStateFlow(VoicePrefs(wakeOnBattery = false))
         override fun save(session: Session) { this.session.value = session }
         override fun clear() { session.value = null }
         override fun updatePrefs(f: (VoicePrefs) -> VoicePrefs) { prefs.value = f(prefs.value) }

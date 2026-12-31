@@ -88,6 +88,7 @@ import { HOOKGUARDS_IPC } from '../shared/hookguards';
 import { readKillLogSince } from './guard/kill-log';
 import { worstMeter } from '../shared/usage';
 import { forkConversation as forkConversationShared, forkConversationEnvelope, type ForkEnvelopeDeps } from './fork-conversation';
+import { startForkInBackground } from './fork-background';
 import { findTranscript, latestContinuation, mungeCwd, transcriptExists as transcriptExistsUnder } from './transcript-path';
 import { computeDisplayName } from './naming';
 import { addLocalDirectory, addLocalPeerEnvelope, checkLocalDirectory, removePeerEnvelope, removeTrackedDirectory, type LocalPeersDeps } from './local-peers';
@@ -103,6 +104,7 @@ import {
   jobStateMtimeMs,
   resumeBackground,
   suggestChatTitle,
+  forkBackground,
   type ClaudeAgentJsonRow,
 } from './claude-cli';
 import { ensureWorkspaceTrusted } from './workspace-trust';
@@ -850,10 +852,27 @@ function startMobile(): void {
       if (dir.remote) return remoteHosts ? remoteHosts.skills(hostKeyOf(dir.remote), dir.path) : [];
       return Array.from(localSlashCommands(dir.path).values()).sort((a, b) => a.name.localeCompare(b.name));
     },
+    // Where android/publish-apk.sh puts the phone app the phone can fetch from this Mac.
+    appReleaseDir: process.env.PEERSFLOW_MOBILE_APK_DIR || path.join(os.homedir(), '.peersflow-mobile'),
     spawn: (req) => spawnConversation({
+      onCreated: req.onCreated,
       dir: req.dir, prompt: req.prompt, title: req.title, model: req.model, chatKind: req.chatKind,
       pinned: true, peerAware: true,
       row: req.contract && req.contract !== 'once' ? { contract: req.contract, contractSource: 'chip' } : undefined,
+    }),
+    // The phone's Fork is the desktop's: same rules, same row. The desktop starts a
+    // copy when its terminal opens; the phone has none, so its first message does it.
+    fork: (id) => forkConversationShared(id, forkDeps),
+    startFork: (conv, prompt) => startForkInBackground(conv, prompt, {
+      // pushConversationPatch reaches only the desktop window; the emit tells the phone.
+      updateConversation: (id, patch) => { pushConversationPatch(store.updateConversation(id, patch)); emitConversationsChanged(); },
+      dispatch: (o) => forkBackground(o),
+      // Long wait: a copy listed late must not be reported as failed and started twice.
+      resolveSession: (short) => resolveSessionByDaemonShort(short, 45000),
+      peerAwareness: (c) => resumePeerAwareness(c),
+      ensureTrusted: async (cwd) => { await ensureWorkspaceTrusted(cwd); },
+      onStarted: () => { syncWatchers(); void refreshNow().catch(() => undefined); },
+      log: (message, detail) => console.log(`[agentsflow] ${message}`, detail),
     }),
     notifications: {
       snapshot: () => notificationsStore ? notificationsStore.snapshot(Date.now()) : { notifications: [], now: new Date().toISOString() },
@@ -2300,6 +2319,8 @@ async function spawnConversation(opts: {
   cwd?: string;
   // 'routine' only for a routine's chat — the one kind that may notify.
   chatKind?: ChatKind;
+  // Called once the row exists, long before the session is up.
+  onCreated?: (conversationId: string) => void;
 }): Promise<{ conversationId: string; sessionId: string; daemonShort: string }> {
   const { dir, prompt } = opts;
   const conversationId = uuid();
@@ -2336,6 +2357,7 @@ async function spawnConversation(opts: {
   store.addConversation(optimistic, opts.afterConversationId ? { afterConversationId: opts.afterConversationId } : undefined);
   broadcastConversations();
   broadcastPinnedOrder();
+  opts.onCreated?.(conversationId);
 
   // A chat started from a typed prompt gets a 1–4 word Haiku title, once.
   // Delegations and routines pass their own title and are left alone.

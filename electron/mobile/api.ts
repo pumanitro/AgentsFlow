@@ -19,6 +19,7 @@ import {
   type PairResponse,
   type PeerSummary,
   type ReplyResponse,
+  type SendStage,
   type SpawnConversationResponse,
   MOBILE_CLAUDE_MODELS,
   type ModelsResponse,
@@ -36,6 +37,7 @@ import { createSkillsCache } from './skills';
 import { HttpError } from './server';
 import { composeWithImages, parseImages, saveImages } from './images';
 import { buildPinnedList } from './pinned';
+import { decorateForkSummary, isPendingFork, maybeStartPendingFork, transcriptFor } from './fork-routes';
 import type { PinnedListResponse } from '../../shared/mobile';
 import type { ApiContext, DeviceRecord, RouteCtx } from './types';
 
@@ -43,6 +45,7 @@ const MAX_TEXT = 20_000;
 const MAX_CLIENT_ID = 80;
 const DEFAULT_PAGE = 50;
 const MAX_PAGE = 200;
+const MAX_FORK_WAITS = 5;
 const SOURCES: MessageSource[] = ['desktop', 'phone', 'voice'];
 const CONTRACTS: RunContract[] = ['once', 'until-done', 'forever'];
 
@@ -110,7 +113,7 @@ export function openNotifications(ctx: ApiContext): MobileNotification[] {
 function summaryOf(ctx: ApiContext, c: Conversation, dirs: ReturnType<ApiContext['deps']['store']['getDirectories']>, rows: ReturnType<ApiContext['deps']['liveRows']>): ConversationSummary {
   const job = c.daemonShort ? ctx.deps.readJobState(c.daemonShort, c.host) : null;
   const mtime = c.daemonShort ? ctx.deps.jobStateMtimeMs(c.daemonShort, c.host) : 0;
-  return toSummary(c, dirs, findLiveRow(c, rows), job, mtime);
+  return decorateForkSummary(ctx, c, toSummary(c, dirs, findLiveRow(c, rows), job, mtime));
 }
 
 /** Every conversation as the phone sees it, in sidebar order (pinned first). */
@@ -255,8 +258,7 @@ export function registerRoutes(ctx: ApiContext): void {
       if (!deps.codexSnapshot) return emptyPage();
       try { return mapCodex(await deps.codexSnapshot(conv.id)); } catch { return emptyPage(); }
     }
-    if (!conv.sessionId) return emptyPage();
-    const file = deps.findTranscript(cwdOf(conv), conv.sessionId);
+    const file = transcriptFor(ctx, conv);
     if (!file) return emptyPage();
     const before = Number(r.query.get('before')) || undefined;
     const limit = Math.min(MAX_PAGE, Math.max(1, Math.floor(Number(r.query.get('limit')) || DEFAULT_PAGE)));
@@ -275,6 +277,10 @@ export function registerRoutes(ctx: ApiContext): void {
     inflight.set(key, p);
     try { return await p; } finally { inflight.delete(key); }
   };
+
+  // What the phone hears while a write runs. Only a request that really does the
+  // work reports; a duplicate stays silent. `failed` says what the HTTP answer says.
+  const failureText = (e: unknown): string => (e instanceof HttpError ? e.message : 'internal error');
 
   // reply + answer share one send path; only the idempotency key and log verb differ.
   const send = async (r: RouteCtx, verb: 'reply' | 'answer'): Promise<ReplyResponse> => {
@@ -295,13 +301,41 @@ export function registerRoutes(ctx: ApiContext): void {
       log(verb, { deviceId: r.device?.id, conversationId: r.params.id, ok: true, recovered: true });
       return { ...landed, duplicate: true };
     }
-    return claim(key, () => sendOnce(r, verb, b, text, key, cached?.pending ? cached : undefined));
+    return claim(key, async () => {
+      const tell = (stage: SendStage, error?: string): void =>
+        ctx.progress(r.device?.id, { clientId, op: verb, stage, conversationId: r.params.id, ...(error !== undefined ? { error } : {}) });
+      tell('received');
+      let res: ReplyResponse;
+      try {
+        res = await sendOnce(r, verb, b, text, clientId, key, cached?.pending ? cached : undefined);
+      } catch (e) {
+        tell('failed', failureText(e));
+        throw e;
+      }
+      if (res.ok) tell('delivered'); else tell('failed', res.error ?? 'could not send');
+      return res;
+    });
   };
-  const sendOnce = async (r: RouteCtx, verb: 'reply' | 'answer', b: Record<string, unknown>, text: string, key: string,
+  const sendOnce = async (r: RouteCtx, verb: 'reply' | 'answer', b: Record<string, unknown>, text: string, clientId: string, key: string,
     prior?: { file?: string; from?: number }): Promise<ReplyResponse> => {
-    const conv = needConv(ctx, r.params.id);
+    let conv = needConv(ctx, r.params.id);
     const logBase = { deviceId: r.device?.id, conversationId: conv.id, ...(verb === 'answer' ? { questionId: typeof b.questionId === 'string' ? b.questionId : undefined } : {}) };
     if (isCodex(conv)) throw new HttpError(503, 'unavailable', 'Codex chats are read-only on the phone for now');
+    // The first message of a copy that never ran starts it; there is no running chat to type into yet.
+    const forkOpts = { deviceId: r.device?.id, clientId, op: verb };
+    let started = await maybeStartPendingFork(ctx, conv, text, forkOpts);
+    // null can also mean "waited for another message's start". The store replaces a row when it
+    // changes, so look again: started = send normally, still pending = that start failed, try ours.
+    for (let i = 0; !started && conv.forkFromSessionId && i < MAX_FORK_WAITS; i++) {
+      conv = needConv(ctx, conv.id);
+      if (!isPendingFork(conv)) break;
+      started = await maybeStartPendingFork(ctx, conv, text, forkOpts);
+    }
+    if (started) {
+      if (started.ok) { ctx.noteSent(conv.id, text, sourceOf(b.source, 'phone')); ctx.idem.set(key, started); }
+      log(verb, { ...logBase, ok: started.ok, via: started.via });
+      return started;
+    }
     if (!conv.sessionId || (!conv.daemonShort && !findLiveRow(conv, deps.liveRows()))) {
       log(verb, { ...logBase, ok: false, error: 'not running' });
       throw new HttpError(409, 'conflict', 'the chat is not running');
@@ -394,9 +428,21 @@ export function registerRoutes(ctx: ApiContext): void {
         return { ...out, duplicate: true };
       }
     }
-    return claim(key, () => spawnOnce(r, b, { peerId, prompt, kind, model, contract, spokenAt, key }));
+    return claim(key, async () => {
+      const tell = (stage: SendStage, more: { conversationId?: string; error?: string } = {}): void =>
+        ctx.progress(r.device?.id, { clientId, op: 'spawn', stage, ...more });
+      tell('received');
+      try {
+        const out = await spawnOnce(r, b, { peerId, prompt, kind, model, contract, spokenAt, key, onCreated: (conversationId) => tell('starting', { conversationId }) });
+        tell('delivered', { conversationId: out.conversationId });
+        return out;
+      } catch (e) {
+        tell('failed', { error: failureText(e) });
+        throw e;
+      }
+    });
   });
-  const spawnOnce = async (r: RouteCtx, b: Record<string, unknown>, a: { peerId: string; prompt: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract; spokenAt?: string; key: string }): Promise<SpawnConversationResponse> => {
+  const spawnOnce = async (r: RouteCtx, b: Record<string, unknown>, a: { peerId: string; prompt: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract; spokenAt?: string; key: string; onCreated: (conversationId: string) => void }): Promise<SpawnConversationResponse> => {
     const { peerId, prompt, kind, model, contract, spokenAt, key } = a;
     const dir = deps.store.getDirectories().find((d) => d.id === peerId);
     if (!dir) throw new HttpError(404, 'not_found', 'no such peer');
@@ -422,7 +468,7 @@ export function registerRoutes(ctx: ApiContext): void {
     ctx.idem.flushSync();
     let spawned: { conversationId: string };
     try {
-      spawned = await deps.spawn({ dir, prompt: req.prompt, title: req.title, chatKind: req.chatKind, model, contract: req.contract });
+      spawned = await deps.spawn({ dir, prompt: req.prompt, title: req.title, chatKind: req.chatKind, model, contract: req.contract, onCreated: a.onCreated });
     } catch (e) {
       log('spawn', { deviceId: r.device?.id, peerId, ok: false, error: e instanceof Error ? e.message : String(e) });
       ctx.idem.set(key, undefined as unknown as SpawnConversationResponse);   // a failed spawn stays retryable

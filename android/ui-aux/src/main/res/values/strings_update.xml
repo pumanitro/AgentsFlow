@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_ready">Version %1$s is ready · tap to install</string>
+    <string name="update_up_to_date">%1$s · up to date</string>
+</resources>

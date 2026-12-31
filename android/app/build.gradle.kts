@@ -12,11 +12,13 @@ android {
         applicationId = "com.peersflow.mobile"
         minSdk = 31
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.2.0"
+        versionCode = 13
+        versionName = "0.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The phone (arm64) and the emulator (x86_64). WebRTC and sherpa-onnx ship large native code for each ABI.
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        // -Pabi=arm64-v8a builds for one of them only: about half the download.
+        val onlyAbi = (project.findProperty("abi") as String?)?.takeIf { it.isNotBlank() }
+        ndk { abiFilters += if (onlyAbi != null) listOf(onlyAbi) else listOf("arm64-v8a", "x86_64") }
     }
 
     buildTypes {

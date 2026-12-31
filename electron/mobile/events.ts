@@ -11,6 +11,7 @@
 import * as fs from 'fs';
 import type { ClientMessage, ConversationDetail, ConversationSummary, FeedItem, MessageEntry, MobileNotification, ServerEvent } from '../../shared/mobile';
 import { openNotifications } from './api';
+import { readMessagesPage } from './transcript-tailer';
 import type { ApiContext, DeviceRecord } from './types';
 
 const HELLO_TIMEOUT_MS = 10_000;
@@ -21,6 +22,8 @@ const HEALTH_MS = 60_000;
 const PING_MS = 30_000;
 const PONG_TIMEOUT_MS = 10_000;
 const OPEN = 1;
+/** Most entries sent for a transcript that appeared late: a new chat holds a few, an old file found late may be huge. */
+const LATE_MAX = 200;
 
 /** The subset of `ws.WebSocket` the hub touches (lets tests pass a fake). */
 type SocketLike = Pick<import('ws').WebSocket, 'on' | 'send' | 'close' | 'ping' | 'terminate' | 'readyState'>;
@@ -74,7 +77,7 @@ export function createEventHub(o: EventHubOptions): EventHub {
   const { ctx } = o;
   const log = ctx.deps.log;
   const sockets = new Set<Sock>();
-  const tails = new Map<string, Set<Sock>>();       // conv id → sockets sharing its tailer
+  const tails = new Map<string, { members: Set<Sock>; end: number }>();   // conv id → sockets sharing its tailer, and how far they were sent
   let lastSummaries = new Map<string, string>();    // id → JSON
   let notifIds = new Set<string>(safeNotifications().map((n) => n.id));
   let debounce: NodeJS.Timeout | null = null;
@@ -103,22 +106,38 @@ export function createEventHub(o: EventHubOptions): EventHub {
     try { return ctx.deps.findTranscript(conv.worktreePath ?? conv.directoryPath, conv.sessionId); } catch { return null; }
   };
 
-  const startTail = (s: Sock, id: string): boolean => {
+  /**
+   * `late`: the socket subscribed before the transcript existed, so the page the
+   * phone fetched was empty and it is sent the file's start too. Not for a fork:
+   * its new file repeats the original's whole history, which the phone refetches.
+   */
+  const startTail = (s: Sock, id: string, late: boolean): boolean => {
+    const file = transcriptOf(id);
     let group = tails.get(id);
-    if (!group) {
-      const file = transcriptOf(id);
-      if (!file) return false;
-      let size = 0;
-      try { size = fs.statSync(file).size; } catch { return false; }
-      group = new Set();
-      tails.set(id, group);
-      const members = group;
-      ctx.tailer.subscribe(id, file, size, (entries, end) => {
-        const tagged = o.tagEntries ? o.tagEntries(id, entries) : entries;
-        for (const m of members) send(m, { type: 'messages.appended', conversationId: id, entries: tagged, end });
-      });
+    if (!group && !file) return false;
+    const catchUp = late && !!file && !ctx.deps.store.getConversation(id)?.forkFromSessionId;
+    const tag = (entries: MessageEntry[]): MessageEntry[] => (o.tagEntries ? o.tagEntries(id, entries) : entries);
+    if (!group || catchUp) {
+      // Up to where the group already is, else to the last complete line: a half-written one is left for the tailer.
+      let page;
+      try {
+        if (!fs.existsSync(file!)) return false;
+        page = readMessagesPage(file!, { before: group?.end, limit: catchUp ? LATE_MAX : 1 });
+      } catch { return false; }
+      if (catchUp && page.entries.length > 0) {
+        send(s, { type: 'messages.appended', conversationId: id, entries: tag(page.entries), end: page.end });
+      }
+      if (!group) {
+        const g = group = { members: new Set<Sock>(), end: page.end };
+        tails.set(id, g);
+        ctx.tailer.subscribe(id, file!, g.end, (entries, end) => {
+          g.end = end;
+          const tagged = tag(entries);
+          for (const m of g.members) send(m, { type: 'messages.appended', conversationId: id, entries: tagged, end });
+        });
+      }
     }
-    group.add(s);
+    group.members.add(s);
     s.tailed.add(id);
     return true;
   };
@@ -127,13 +146,13 @@ export function createEventHub(o: EventHubOptions): EventHub {
     if (!s.tailed.delete(id)) return;
     const group = tails.get(id);
     if (!group) return;
-    group.delete(s);
-    if (group.size === 0) { tails.delete(id); ctx.tailer.unsubscribe(id); }
+    group.members.delete(s);
+    if (group.members.size === 0) { tails.delete(id); ctx.tailer.unsubscribe(id); }
   };
 
   const tickDetails = (s: Sock): void => {
     for (const id of s.subs) {
-      if (!s.tailed.has(id)) startTail(s, id);           // a fresh chat's transcript appears a few seconds in
+      if (!s.tailed.has(id)) startTail(s, id, true);     // a fresh chat's transcript appears a few seconds in
       let d: ConversationDetail | null = null;
       try { d = o.detail(id); } catch (e) { log('socket', { deviceId: s.device.id, conversationId: id, ok: false, error: String(e) }); }
       if (!d) continue;
@@ -154,7 +173,7 @@ export function createEventHub(o: EventHubOptions): EventHub {
     for (const id of ids) {
       if (typeof id !== 'string' || !id || s.subs.has(id)) continue;
       s.subs.add(id);
-      startTail(s, id);
+      startTail(s, id, false);
     }
     syncDetailTimer(s);
     tickDetails(s);

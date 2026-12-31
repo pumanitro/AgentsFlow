@@ -1,7 +1,12 @@
 package com.peersflow.mobile.net
 
+import com.peersflow.mobile.wire.AnswerRequest
 import com.peersflow.mobile.wire.ApiResult
+import com.peersflow.mobile.wire.AppRelease
+import com.peersflow.mobile.wire.AppTicketResponse
 import com.peersflow.mobile.wire.ConnectionState
+import com.peersflow.mobile.wire.ForkRequest
+import com.peersflow.mobile.wire.ForkResponse
 import com.peersflow.mobile.wire.LiveCloseResponse
 import com.peersflow.mobile.wire.LiveSessionCreateRequest
 import com.peersflow.mobile.wire.LiveSessionCreateResponse
@@ -10,6 +15,10 @@ import com.peersflow.mobile.wire.LiveTextRequest
 import com.peersflow.mobile.wire.LiveVoiceConfig
 import com.peersflow.mobile.wire.PairRequest
 import com.peersflow.mobile.wire.PairResponse
+import com.peersflow.mobile.wire.ReplyRequest
+import com.peersflow.mobile.wire.ReplyResponse
+import com.peersflow.mobile.wire.SpawnConversationRequest
+import com.peersflow.mobile.wire.SpawnConversationResponse
 import com.peersflow.mobile.wire.WireJson
 import com.peersflow.mobile.wire.fakes.InMemorySessionStore
 import kotlinx.coroutines.runBlocking
@@ -24,6 +33,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class OkHttpApiClientTest {
     private lateinit var server: MockWebServer
@@ -281,5 +291,56 @@ class OkHttpApiClientTest {
         val first = server.takeRequest()
         assertEquals("GET /api/v1/voice/live/sessions/live_1", "${first.method} ${first.path}")
         assertEquals("Bearer ${TestData.TOKEN}", first.getHeader("Authorization"))
+    }
+
+    @Test
+    fun forkPostsTheClientIdAndDecodesTheCopy() = runBlocking {
+        server.enqueue(json(200, """{"conversationId":"c2","title":"Build (copy)","reused":true}"""))
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+
+        assertEquals(ApiResult.Ok(ForkResponse("c2", "Build (copy)", reused = true)), api.fork("c 1", ForkRequest("k1")))
+        assertEquals(ApiResult.Err("not_found", "not found", 404), api.fork("c1", ForkRequest("k2")))
+
+        val req = server.takeRequest()
+        assertEquals("POST /api/v1/conversations/c%201/fork", "${req.method} ${req.path}")
+        assertEquals("""{"clientId":"k1"}""", req.body.readUtf8())
+        assertEquals("Bearer ${TestData.TOKEN}", req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun appUpdateCalls() = runBlocking {
+        server.enqueue(json(200, """{"available":true,"versionCode":12,"versionName":"0.4.0","sizeBytes":9000000000,"sha256":"ab","builtAt":"t"}"""))
+        server.enqueue(json(200, """{"url":"https://mac/api/v1/app/download/f00","expiresAt":"t2"}"""))
+        server.enqueue(json(404, """{"error":"not found","code":"not_found"}"""))
+        server.enqueue(json(404, """{"error":"no build is published","code":"not_found"}"""))
+
+        assertEquals(ApiResult.Ok(AppRelease(true, 12, "0.4.0", 9_000_000_000, "ab", "t")), api.appLatest())
+        assertEquals(ApiResult.Ok(AppTicketResponse("https://mac/api/v1/app/download/f00", "t2")), api.appTicket())
+        assertEquals(ApiResult.Err("not_found", "not found", 404), api.appLatest())
+        assertEquals(ApiResult.Err("not_found", "no build is published", 404), api.appTicket())
+
+        val latest = server.takeRequest()
+        assertEquals("GET /api/v1/app/latest", "${latest.method} ${latest.path}")
+        val ticket = server.takeRequest()
+        assertEquals("POST /api/v1/app/ticket", "${ticket.method} ${ticket.path}")
+        assertEquals("{}", ticket.body.readUtf8())
+    }
+
+    /** Starting a copy or a new chat can take the Mac 45 s: those calls wait at least 60 s whatever the shared client says. */
+    @Test
+    fun sendsOutliveAShortReadTimeout() = runBlocking {
+        val hasty = OkHttpApiClient(store, TestData.client().newBuilder()
+            .readTimeout(300, TimeUnit.MILLISECONDS).callTimeout(400, TimeUnit.MILLISECONDS).build())
+        fun late(body: String) = json(200, body).setHeadersDelay(1_200, TimeUnit.MILLISECONDS)
+
+        server.enqueue(late("""{"ok":true,"via":"fork-start"}"""))
+        assertEquals(ApiResult.Ok(ReplyResponse(true, "fork-start")), hasty.reply("c1", ReplyRequest("hi", "phone", "k1")))
+        server.enqueue(late("""{"ok":true,"via":"fork-start"}"""))
+        assertEquals(ApiResult.Ok(ReplyResponse(true, "fork-start")), hasty.answer("c1", AnswerRequest(null, "hi", "phone", "k2")))
+        server.enqueue(late("""{"conversationId":"c9"}"""))
+        assertEquals(ApiResult.Ok(SpawnConversationResponse("c9")), hasty.spawn(SpawnConversationRequest("p1", "hi", "chat", clientId = "k3")))
+
+        server.enqueue(late("""{"ok":true}"""))
+        assertEquals(true, (hasty.ping() as ApiResult.Err).transport)   // every other call keeps the shared limits
     }
 }

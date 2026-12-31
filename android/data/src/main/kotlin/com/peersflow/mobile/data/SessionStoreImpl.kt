@@ -85,13 +85,21 @@ class SessionStoreImpl(ctx: Context) : SessionStore {
         val voicePeerId: String? = null, val stayConnected: Boolean = true, val biometric: Boolean = false,
         val speakAlways: Boolean = true, val quietFrom: Int? = null, val quietTo: Int? = null,
         val ttsVoice: String = "marin", val liveStt: Boolean = true, val chatModel: String = "",
-        val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = false,
+        val liveConversation: Boolean = true, val wakeWord: Boolean = true, val wakeOnBattery: Boolean = true,
         val v: Int = 1,
     ) {
         fun toPrefs() = VoicePrefs(voicePeerId, stayConnected, biometric, speakAlways, quietFrom, quietTo, ttsVoice, liveStt, chatModel, liveConversation, wakeWord, wakeOnBattery)
 
-        /** v2 (2026-12): answers are spoken by default, also on phones that saved "off" under the old default. Runs once. */
-        private fun upgraded(): StoredPrefs = if (v < VERSION) copy(speakAlways = true, v = VERSION) else this
+        /**
+         * New defaults, also for phones that saved the old one; each runs once. v2 (2026-12): answers are spoken.
+         * v3 (2026-12): "Hi Lisa" listens all the time, not only on the charger.
+         */
+        private fun upgraded(): StoredPrefs {
+            var p = this
+            if (p.v < 2) p = p.copy(speakAlways = true, v = 2)
+            if (p.v < 3) p = p.copy(wakeOnBattery = true, v = 3)
+            return p
+        }
 
         companion object {
             fun of(p: VoicePrefs) = StoredPrefs(p.voicePeerId, p.stayConnected, p.biometric, p.speakAlways, p.quietFrom, p.quietTo, p.ttsVoice, p.liveStt, p.chatModel,
@@ -105,7 +113,7 @@ class SessionStoreImpl(ctx: Context) : SessionStore {
                 return now.toPrefs()
             }
 
-            private const val VERSION = 2
+            private const val VERSION = 3
         }
     }
 

@@ -16,7 +16,7 @@ class StoredPrefsTest {
         val want = VoicePrefs(voicePeerId = "p1", speakAlways = true, quietFrom = 60, liveStt = false, chatModel = "opus")
 
         assertEquals(want, read(old))
-        assertEquals(2, WireJson.decodeFromString(StoredPrefs.serializer(), saved.single()).v)
+        assertEquals(3, WireJson.decodeFromString(StoredPrefs.serializer(), saved.single()).v)
 
         assertEquals("the upgraded record reads the same and is not saved again", want, read(saved.single()))
         assertEquals(1, saved.size)
@@ -27,8 +27,14 @@ class StoredPrefsTest {
         assertEquals(emptyList<String>(), saved)
     }
 
+    @Test fun aVersion2RecordListensAllTheTimeOnceAndKeepsItsOwnChoices() {
+        val v2 = """{"speakAlways":false,"wakeOnBattery":false,"v":2}"""
+        assertEquals(VoicePrefs(speakAlways = false, wakeOnBattery = true), read(v2))
+        assertEquals(false, read(written(VoicePrefs(wakeOnBattery = false))).wakeOnBattery)
+    }
+
     @Test fun theVoiceSwitchesRoundTrip() {
-        val p = VoicePrefs(liveConversation = false, wakeWord = false, wakeOnBattery = true)
+        val p = VoicePrefs(liveConversation = false, wakeWord = false, wakeOnBattery = false)
         assertEquals(p, read(written(p)))
     }
 }

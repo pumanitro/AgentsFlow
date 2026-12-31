@@ -8,8 +8,6 @@ import android.content.Intent
 import android.provider.Settings
 import android.util.Log
 
-const val REQUEST_ASSISTANT_ROLE = 71
-
 fun Context.findActivity(): Activity? {
     var c: Context? = this
     while (c is ContextWrapper) {
@@ -19,23 +17,21 @@ fun Context.findActivity(): Activity? {
     return null
 }
 
-/** Asks to become the default digital assistant; falls back to the system voice-input settings page. */
+/**
+ * Opens the page where the assistant app is chosen. Android lets no app ask for this role with a question of its own:
+ * a role request closes at once without showing anything.
+ */
 fun requestAssistantRole(ctx: Context) {
     val activity = ctx.findActivity()
-    val rm = ctx.getSystemService(RoleManager::class.java)
-    if (activity != null && rm != null && rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
+    for (action in listOf(Settings.ACTION_VOICE_INPUT_SETTINGS, Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) {
+        val i = Intent(action)
+        if (activity == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
-            @Suppress("DEPRECATION")
-            activity.startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT), REQUEST_ASSISTANT_ROLE)
+            (activity ?: ctx).startActivity(i)
             return
         } catch (e: RuntimeException) {
-            Log.w("PeersFlow", "role request failed (${e.javaClass.simpleName}); opening voice input settings")
+            Log.w("PeersFlow", "$action not available (${e.javaClass.simpleName})")
         }
-    }
-    runCatching {
-        val i = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
-        if (activity == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        (activity ?: ctx).startActivity(i)
     }
 }
 

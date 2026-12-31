@@ -11,6 +11,7 @@ import com.peersflow.mobile.data.repos.OutcomesRepositoryImpl
 import com.peersflow.mobile.data.repos.ServerStatusRepositoryImpl
 import com.peersflow.mobile.glue.AndroidNetLogger
 import com.peersflow.mobile.glue.AndroidVoiceLog
+import com.peersflow.mobile.glue.AppUpdaterImpl
 import com.peersflow.mobile.glue.BiometricActionGate
 import com.peersflow.mobile.glue.internetReachable
 import com.peersflow.mobile.live.AndroidLiveServiceControl
@@ -37,6 +38,7 @@ import com.peersflow.mobile.wake.WakeWordControl
 import com.peersflow.mobile.wire.ActionGate
 import com.peersflow.mobile.wire.ApiClient
 import com.peersflow.mobile.wire.ApiResult
+import com.peersflow.mobile.wire.AppHooks
 import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.EventStream
@@ -161,6 +163,7 @@ object AppGraph {
         live = LiveVoiceControllerImpl(api, events, sessionImpl, liveTransports, scope, AndroidLiveServiceControl(app))
         wake = SherpaWakeWordDetector(app)
         WakeHost.set(sessionImpl, wake)
+        AppHooks.updater = AppUpdaterImpl(api, scope, AppUpdaterImpl.installedVersionCode(app))
         VoiceHooks.live = live
         VoiceHooks.liveIntent = { ctx, source -> LiveTalkActivity.intent(ctx, source) }
         VoiceHooks.classicIntent = { ctx, source, notice ->
@@ -168,15 +171,18 @@ object AppGraph {
         }
         VoiceHooks.showAssistant = { false } // LisaVoiceInteractionService replaces this once the system binds it
         VoiceHooks.syncWake = { ctx -> WakeWordControl.sync(ctx) }
+        VoiceHooks.holdMic = { hold -> WakeWordControl.holdMic(app, hold) }
         VoiceHooks.wakeStatus = { ctx -> WakeWordControl.status(ctx) }
         initialized = true
     }
 
-    /** An activity came to the foreground: keep the stream up even when the service is off, and reconnect now. */
+    /** An activity came to the foreground: keep the stream up even when the service is off, reconnect now, look for a newer app. */
     fun onForeground(reason: String) {
         if (!isPaired) return
         events.start()
         events.kick(reason)
+        (repo as? ConversationRepositoryImpl)?.catchUp()   // a dead socket can look alive for ~35 s; an open chat must not wait for it
+        AppHooks.updater?.refresh()
     }
 
     /** Freshly paired: pull the lists and the vocabulary right away instead of waiting for the next tick. */

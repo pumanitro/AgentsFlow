@@ -1,8 +1,10 @@
+import * as fs from 'fs';
 import * as http from 'http';
 import type { Duplex } from 'stream';
+import { pipeline } from 'stream/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { MOBILE_API_PREFIX, type ApiError, type ApiErrorCode } from '../../shared/mobile';
-import type { AuthService, DeviceRecord, GatewayServer, LogFn, RouteCtx, RouteHandler, RouteScope } from './types';
+import type { AuthService, DeviceRecord, GatewayServer, LogFn, RawResponse, RouteCtx, RouteHandler, RouteScope } from './types';
 
 // The gateway's HTTP + WebSocket front door. It binds to 127.0.0.1 only:
 // the phone reaches it through `tailscale serve`, which proxies from the
@@ -22,6 +24,8 @@ export function badRequest(msg: string): HttpError {
 
 // Large enough for a reply carrying a few phone photos (base64, downscaled on the phone).
 const BODY_LIMIT = 24 * 1024 * 1024;
+// A download that moved no byte for this long is dead (the tunnel's guard does not pass a hang-up on).
+const STREAM_IDLE_MS = 2 * 60_000;
 const PAIR_LIMIT = 5;
 const PAIR_WINDOW_MS = 60_000;
 const EVENTS_PATH = `${MOBILE_API_PREFIX}/events`;
@@ -62,6 +66,28 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown, close
   });
   res.end(text);
 }
+
+const isRaw = (v: unknown): v is RawResponse => !!v && typeof v === 'object' && (v as { raw?: unknown }).raw === true;
+
+/** Streams the file of a raw answer; a missing file leaves as a 404 before any header is sent. */
+async function sendFile(res: http.ServerResponse, raw: RawResponse): Promise<void> {
+  const missing = (): HttpError => new HttpError(404, 'not_found', 'not found');
+  let fh: fs.promises.FileHandle;
+  try { fh = await fs.promises.open(raw.file, 'r'); } catch { throw missing(); }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw missing();
+    // The length of the file that is open now: it may have been replaced since the handler looked.
+    res.writeHead(raw.status, { ...raw.headers, 'content-length': String(st.size), 'cache-control': 'no-store' });
+    res.setTimeout(STREAM_IDLE_MS, () => res.destroy());
+    await pipeline(fh.createReadStream({ autoClose: false }), res);
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/** The ticket in a download address is a permission; it never reaches a log. */
+const loggablePath = (p: string): string => p.replace(/(\/app\/download\/).*/, '$1…');
 
 const errBody = (code: ApiErrorCode, error: string): ApiError => ({ error, code });
 
@@ -144,8 +170,15 @@ export function createGatewayServer(o: { port: number; devMode: boolean; auth: A
 
       const ctx: RouteCtx = { device, params: hit.params, query: url.searchParams, body, ip, devMode: o.devMode, headers: req.headers };
       const result = await hit.r.handler(ctx);
+      if (isRaw(result)) {
+        if (req.method !== 'GET') throw new Error('a raw answer is for GET routes only');
+        await sendFile(res, result);
+        return;
+      }
       sendJson(res, 200, result === undefined ? { ok: true } : result);
     } catch (e) {
+      // A download cut off half-way: the status line is gone, only the connection can say it failed.
+      if (res.headersSent) { res.destroy(); return; }
       // If the request body was never read (rejected before parsing), close the
       // connection so the unread bytes cannot poison the next request.
       const unread = !req.readableEnded;
@@ -154,7 +187,7 @@ export function createGatewayServer(o: { port: number; devMode: boolean; auth: A
         if (unread) req.resume();
         return;
       }
-      o.log('route failed', { path: pathname, error: e instanceof Error ? e.message : String(e) });
+      o.log('route failed', { path: loggablePath(pathname), error: e instanceof Error ? e.message : String(e) });
       sendJson(res, 500, errBody('unavailable', 'internal error'), unread);
       if (unread) req.resume();
     }

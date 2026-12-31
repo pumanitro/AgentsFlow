@@ -4,6 +4,8 @@ import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ImageAttachment
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.Delivery
+import com.peersflow.mobile.wire.ForkResult
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.ModelCatalog
 import com.peersflow.mobile.wire.ModelOption
@@ -77,6 +79,35 @@ class InMemoryConversationRepository(
 
     override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult =
         record("startChat", peerId, prompt)
+
+    /** What [deliveries] shows; tests set it directly. */
+    val deliveryList = MutableStateFlow<List<Delivery>>(emptyList())
+    /** The clientId of every [send] and [startChat] that passed one, newest last. */
+    val clientIds = mutableListOf<String>()
+    var forkResult: ForkResult = ForkResult.Forked("fake-fork", "Fake fork", reused = false)
+
+    override fun deliveries(): Flow<List<Delivery>> = deliveryList
+
+    override suspend fun send(id: String, text: String, source: String, images: List<ImageAttachment>, clientId: String): SendResult {
+        clientIds += clientId
+        return send(id, text, source, images)
+    }
+
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String): SendResult {
+        clientIds += clientId
+        return startChat(peerId, prompt, kind, spokenAt, source, model)
+    }
+
+    override suspend fun retryDelivery(clientId: String): SendResult = record("retry", clientId, "")
+
+    override suspend fun dismissDelivery(clientId: String) {
+        record("dismiss", clientId, "")
+    }
+
+    override suspend fun fork(id: String): ForkResult {
+        record("fork", id, "")
+        return forkResult
+    }
 
     private fun record(cmd: String, id: String, text: String): SendResult {
         commands += Triple(cmd, id, text)

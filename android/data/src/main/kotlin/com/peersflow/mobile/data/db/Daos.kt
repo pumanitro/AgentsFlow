@@ -76,6 +76,19 @@ interface MessageDao {
     @Upsert
     suspend fun upsertAll(rows: List<MessageEntity>)
 
+    @Query("SELECT id FROM messages WHERE conversationId = :convId")
+    suspend fun ids(convId: String): List<String>
+
+    @Query("DELETE FROM messages WHERE conversationId = :convId AND id IN (:ids)")
+    suspend fun deleteIds(convId: String, ids: List<String>)
+
+    /** Upserts [rows] in order. [redo] is deleted first: rows that need a new place (an update keeps the old rowid), or that go. */
+    @Transaction
+    suspend fun upsertInOrder(convId: String, rows: List<MessageEntity>, redo: List<String>) {
+        redo.chunked(500).forEach { deleteIds(convId, it) }   // SQLite limits the variables of one statement
+        upsertAll(rows)
+    }
+
     @Query("DELETE FROM messages WHERE conversationId = :convId")
     suspend fun deleteFor(convId: String)
 }

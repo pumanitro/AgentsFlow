@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -26,7 +28,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -34,17 +35,17 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.peersflow.mobile.wire.DeliveryStage
+import com.peersflow.mobile.wire.SendOps
 
 /** "New chat" screen: pick the agent and model, then type the first message. */
 @Composable
 fun NewChatScreen(vm: NewChatViewModel, onBack: () -> Unit, onOpenChat: (String) -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
-    val context = LocalContext.current
     LaunchedEffect(state.exit) {
         when (val e = state.exit) {
             is NewChatExit.OpenChat -> { vm.consumeExit(); onOpenChat(e.conversationId) }
-            // A system toast survives leaving the screen; the in-screen snackbar would not.
-            is NewChatExit.Back -> { vm.consumeExit(); android.widget.Toast.makeText(context, e.message, android.widget.Toast.LENGTH_LONG).show(); onBack() }
+            is NewChatExit.Back -> { vm.consumeExit(); ScreenNote.leave(e.message); onBack() }
             null -> Unit
         }
     }
@@ -53,7 +54,8 @@ fun NewChatScreen(vm: NewChatViewModel, onBack: () -> Unit, onOpenChat: (String)
         NewChatActions(
             onText = vm::setText, onSend = vm::send, onMicDown = vm::startListening, onMicUp = vm::stopListening,
             onMicCancel = vm::cancelListening, onPickAgent = vm::pickAgent, onPickModel = vm::pickModel,
-            onToastDismissed = vm::dismissToast,
+            onToastDismissed = vm::dismissToast, onRetry = vm::retry, onDelete = vm::deleteDelivery,
+            onDismissRecordingError = vm::dismissRecordingError,
         ),
     )
 }
@@ -67,6 +69,9 @@ internal class NewChatActions(
     val onPickAgent: (String) -> Unit = {},
     val onPickModel: (String) -> Unit = {},
     val onToastDismissed: () -> Unit = {},
+    val onRetry: () -> Unit = {},
+    val onDelete: () -> Unit = {},
+    val onDismissRecordingError: () -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +98,7 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
     val composerActions = ComposerActions(
         onText = actions.onText, onSend = actions.onSend, onMicDown = actions.onMicDown, onMicUp = actions.onMicUp,
         onMicCancel = actions.onMicCancel, onCancelConfirm = {}, onEditConfirm = {}, onStop = {}, onDone = {}, onReopen = {},
+        onDismissRecordingError = actions.onDismissRecordingError,
     )
 
     Scaffold(
@@ -114,7 +120,8 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
             }
         },
         bottomBar = {
-            Column {
+            // While the first message is on its way there is nothing to type here: its chat opens in a moment.
+            if (!state.sending) Column {
                 HorizontalDivider(color = UiColors.outline, thickness = 1.5.dp)
                 Composer(
                     composerState, composerActions, focus, showPhoto = false,
@@ -133,7 +140,12 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            Text(
+            val d = state.delivery
+            if (d != null) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("newchat_progress").padding(vertical = 16.dp)) {
+                    DeliveryBubble(d, state.peers.firstOrNull { it.id == d.peerId }?.name.orEmpty(), actions.onRetry, actions.onDelete, screenTag = "newchat")
+                }
+            } else Text(
                 if (state.peers.isEmpty()) stringResource(R.string.newchat_no_agents) else stringResource(R.string.newchat_hint),
                 color = UiColors.onBg, fontSize = 15.sp, modifier = Modifier.fillMaxWidth().padding(24.dp),
             )
@@ -150,4 +162,24 @@ private fun NewChatPreview() = UiMainTheme {
             {}, NewChatActions(),
         )
     }
+}
+
+private val draftSample = NewChatUiState(peers = PreviewData.peers, peerId = "p1", model = "opus")
+
+@Preview(name = "the Mac is starting the agent", widthDp = 360, heightDp = 640)
+@Composable
+private fun NewChatStartingPreview() = UiMainTheme {
+    NewChatContent(draftSample.copy(sending = true, delivery = sampleDelivery(DeliveryStage.RECEIVED, SendOps.SPAWN)), {}, NewChatActions())
+}
+
+@Preview(name = "the start failed", widthDp = 360, heightDp = 640)
+@Composable
+private fun NewChatFailedPreview() = UiMainTheme {
+    NewChatContent(
+        draftSample.copy(
+            text = "Say hello from the phone",
+            delivery = sampleDelivery(DeliveryStage.FAILED, SendOps.SPAWN, error = "Directory does not exist: /Users/me/projects/old-website"),
+        ),
+        {}, NewChatActions(),
+    )
 }

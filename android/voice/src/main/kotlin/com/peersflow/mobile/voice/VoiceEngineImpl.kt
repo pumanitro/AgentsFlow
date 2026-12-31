@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
  * Picks the speech providers. Listening: live when [online] and [liveEnabled], else file when [online], else
  * on-device; a live [SttUnavailable] or [SttDropped] restarts on the file provider with every captured frame.
  * Speaking: [cloudTts] when [online], else [deviceTts]; any cloud failure falls back to [deviceTts].
+ * After the cloud refused the account (see [CLOUD_COOLDOWN_MS]) listening stays on-device for a while.
  * [online] means "internet reachable", not "Mac reachable". [voice] supplies the user's cloud voice (null = marin).
  */
 class VoiceEngineImpl(
@@ -35,9 +36,11 @@ class VoiceEngineImpl(
     private val voice: () -> String? = { null },
     private val log: VoiceLog = VoiceLog.NONE,
     private val vocabularyRefreshMs: Long = 6 * 60 * 60 * 1000L,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : VoiceEngine {
     private val _vocabulary = MutableStateFlow<List<String>>(emptyList())
     override val vocabulary: StateFlow<List<String>> = _vocabulary.asStateFlow()
+    @Volatile private var cloudRefusedAt: Long? = null
 
     init {
         scope.launch {
@@ -65,9 +68,12 @@ class VoiceEngineImpl(
     fun configWithVocabulary(base: SttConfig): SttConfig =
         base.copy(keywords = (base.keywords + _vocabulary.value).map { it.trim() }.filter { it.isNotEmpty() }.distinct())
 
+    /** A clock that was set back does not make the wait longer. */
+    private fun coolingDown(): Boolean = cloudRefusedAt?.let { clock() - it in 0 until CLOUD_COOLDOWN_MS } ?: false
+
     override fun listen(config: SttConfig, source: AudioSource, onPartial: (String) -> Unit): ListenHandle {
         val cfg = configWithVocabulary(config).copy(sampleRate = source.sampleRate)
-        val isOnline = online()
+        val isOnline = online() && !coolingDown()
         val primary = when {
             isOnline && liveEnabled() && live != null -> live
             isOnline && file != null -> file
@@ -77,7 +83,7 @@ class VoiceEngineImpl(
         // Without a key the fallback could only fail with "no OpenAI key" and would hide the phone
         // recognizer's real error — what the user saw on 2026-11-02.
         val fallback = file.takeIf { it !== primary && isOnline }
-        return EngineListenHandle(cfg, source, onPartial, primary, fallback, scope, log)
+        return EngineListenHandle(cfg, source, onPartial, primary, fallback, scope, log) { cloudRefusedAt = clock() }
     }
 
     override suspend fun speak(text: String, cacheKey: String?): TtsHandle {
@@ -94,5 +100,10 @@ class VoiceEngineImpl(
         }
         val device = deviceTts ?: throw IllegalStateException("no TTS available")
         return device.speak(text, null)
+    }
+
+    companion object {
+        /** How long the cloud is left alone after it refused the account (wrong key, no credit). */
+        const val CLOUD_COOLDOWN_MS = 10 * 60_000L
     }
 }

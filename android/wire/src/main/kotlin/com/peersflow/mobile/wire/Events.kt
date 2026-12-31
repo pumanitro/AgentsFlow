@@ -31,6 +31,8 @@ sealed interface ServerEvent {
   data class Pong(val serverTime: String) : ServerEvent
   data class Error(val message: String) : ServerEvent
   data class VoiceLive(val sessionId: String, val at: String, val event: LiveVoiceEvent) : ServerEvent
+  /** How far the Mac got with a send of this phone; `op` is one of [SendOps], `stage` one of [SendStages]. */
+  data class SendProgress(val clientId: String, val op: String, val stage: String, val conversationId: String?, val error: String?) : ServerEvent
   data class Unknown(val type: String, val raw: JsonObject) : ServerEvent
 }
 object EventCodec {   // implemented in :wire by wave 0
@@ -67,6 +69,13 @@ object EventCodec {   // implemented in :wire by wave 0
       "server.health" -> ServerEvent.Health(WireJson.decodeFromJsonElement(ServerHealth.serializer(), obj.req("health")))
       "pong" -> ServerEvent.Pong(obj["serverTime"]?.jsonPrimitive?.contentOrNull ?: "")
       "error" -> ServerEvent.Error(obj["message"]?.jsonPrimitive?.contentOrNull ?: "")
+      "send.progress" -> ServerEvent.SendProgress(
+        clientId = obj.req("clientId").jsonPrimitive.content,
+        op = obj.req("op").jsonPrimitive.content,
+        stage = obj.req("stage").jsonPrimitive.content,
+        conversationId = obj.text("conversationId"),
+        error = obj.text("error"),
+      )
       "voice.live" -> liveEvent(obj.req("event").jsonObject)?.let {
         ServerEvent.VoiceLive(
           sessionId = obj.req("sessionId").jsonPrimitive.content,

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="machine_agent_updates">
+        <item quantity="one">%d update from another agent</item>
+        <item quantity="other">%d updates from other agents</item>
+    </plurals>
+    <plurals name="machine_task_updates">
+        <item quantity="one">%d background task</item>
+        <item quantity="other">%d background tasks</item>
+    </plurals>
+    <plurals name="machine_command_outputs">
+        <item quantity="one">%d command output</item>
+        <item quantity="other">%d command outputs</item>
+    </plurals>
+    <plurals name="machine_updates">
+        <item quantity="one">%d update</item>
+        <item quantity="other">%d updates</item>
+    </plurals>
+    <plurals name="machine_show_earlier">
+        <item quantity="one">Show %d earlier update</item>
+        <item quantity="other">Show %d earlier updates</item>
+    </plurals>
+    <string name="machine_another_agent">Another agent</string>
+    <string name="machine_task">Background task</string>
+    <string name="machine_command">Command output</string>
+    <string name="machine_compact">Earlier messages were summarised to save space</string>
+    <string name="machine_interrupt">You stopped the agent</string>
+    <string name="machine_step_done">finished a step</string>
+    <string name="machine_show_more">Show more</string>
+    <string name="machine_show_less">Show less</string>
+</resources>

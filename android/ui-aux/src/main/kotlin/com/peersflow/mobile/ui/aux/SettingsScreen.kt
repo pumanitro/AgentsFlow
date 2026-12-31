@@ -15,11 +15,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,7 +44,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,14 +61,20 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
+import com.peersflow.mobile.wire.AppHooks
+import com.peersflow.mobile.wire.AppRelease
 import com.peersflow.mobile.wire.Palette
+import com.peersflow.mobile.wire.ServerHealth
 import com.peersflow.mobile.wire.WakeStatus
+import com.peersflow.mobile.wire.isNewerThan
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.URI
 import java.util.Locale
 
@@ -80,21 +87,17 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, onUnpaired: () -> 
     val owner = LocalLifecycleOwner.current
 
     LaunchedEffect(Unit) { vm.unpaired.collect { onUnpaired() } }
-    // The status follows the charger, the headset and the microphone, none of which report to this screen.
+    LaunchedEffect(Unit) { AppHooks.updater?.refresh() }
+    // The checklist and the status follow the phone (permissions, charger, microphone), and nothing reports that here.
     LaunchedEffect(owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
+                vm.refreshSetup(ctx)
                 vm.refreshWake(ctx)
                 delay(WAKE_STATUS_POLL_MS)
             }
         }
     }
-    DisposableEffect(owner) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) vm.refreshRole(ctx) }
-        owner.lifecycle.addObserver(obs)
-        onDispose { owner.lifecycle.removeObserver(obs) }
-    }
-
     Scaffold(
         containerColor = Color(Palette.BG),
         topBar = {
@@ -121,10 +124,10 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, onUnpaired: () -> 
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            HiLisaSection(state, vm, ctx)
             ServerSection(state, vm)
             VoiceSection(state, vm, ctx)
             ConnectionSection(state, vm)
-            AssistantSection(state, vm, ctx)
             SamsungChecklist(ctx)
             AboutSection(state, ctx)
         }
@@ -145,11 +148,12 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
     }
 }
 
+/** The gap stays at any text size; a long value wraps in its own column, aligned to the right edge like the short ones. */
 @Composable
 private fun KeyValue(label: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(label, color = Color(Palette.MUTED), fontSize = 14.sp)
-        Text(value, color = Color(Palette.ON_BG), fontSize = 14.sp)
+        Text(value, color = Color(Palette.ON_BG), fontSize = 14.sp, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
     }
 }
 
@@ -246,16 +250,6 @@ private fun VoiceSection(state: SettingsUiState, vm: SettingsViewModel, ctx: Con
             stringResource(R.string.live_conversation), stringResource(R.string.live_conversation_helper),
             prefs.liveConversation, Modifier.testTag("settings_live_conversation"), { vm.setLiveConversation(ctx, it) },
         )
-        SwitchRow(
-            stringResource(R.string.wake_word), stringResource(R.string.wake_word_helper),
-            prefs.wakeWord, Modifier.testTag("settings_wake_word"), { vm.setWakeWord(ctx, it) },
-        )
-        SwitchRow(
-            stringResource(R.string.wake_on_battery), stringResource(R.string.wake_on_battery_helper),
-            prefs.wakeOnBattery, Modifier.testTag("settings_wake_on_battery"), { vm.setWakeOnBattery(ctx, it) },
-            rowModifier = Modifier.padding(start = 16.dp), enabled = prefs.wakeWord,
-        )
-        WakeStatusLine(state.wakeStatus)
         SwitchRow(stringResource(R.string.live_stt), null, prefs.liveStt, Modifier.testTag("settings_live_stt"), vm::setLiveStt)
         SwitchRow(stringResource(R.string.speak_always), null, prefs.speakAlways, Modifier.testTag("settings_speak_always"), vm::setSpeakAlways)
         QuietHoursRow(prefs.quietFrom, prefs.quietTo, vm::setQuietHours)
@@ -269,6 +263,25 @@ private fun VoiceSection(state: SettingsUiState, vm: SettingsViewModel, ctx: Con
             modifier = Modifier.fillMaxWidth(),
         )
         Text(stringResource(R.string.ai_disclosure), color = Color(Palette.MUTED), fontSize = 12.sp)
+    }
+}
+
+/** Everything about "Hi Lisa" in one place: what the phone still has to allow, the switches, and what happens right now. */
+@Composable
+private fun HiLisaSection(state: SettingsUiState, vm: SettingsViewModel, ctx: Context) {
+    val prefs = state.prefs
+    SectionCard(stringResource(R.string.section_hi_lisa)) {
+        HiLisaSteps(state.setup, state.wakeStatus, ctx, { vm.requestAssistantRole(ctx) }, { vm.setupChanged(ctx) })
+        SwitchRow(
+            stringResource(R.string.wake_word), stringResource(R.string.wake_word_helper),
+            prefs.wakeWord, Modifier.testTag("settings_wake_word"), { vm.setWakeWord(ctx, it) },
+        )
+        SwitchRow(
+            stringResource(R.string.wake_on_battery), stringResource(R.string.wake_on_battery_helper),
+            prefs.wakeOnBattery, Modifier.testTag("settings_wake_on_battery"), { vm.setWakeOnBattery(ctx, it) },
+            rowModifier = Modifier.padding(start = 16.dp), enabled = prefs.wakeWord,
+        )
+        WakeStatusLine(state.wakeStatus)
     }
 }
 
@@ -386,23 +399,8 @@ private fun ConnectionSection(state: SettingsUiState, vm: SettingsViewModel) {
     }
 }
 
-@Composable
-private fun AssistantSection(state: SettingsUiState, vm: SettingsViewModel, ctx: Context) {
-    SectionCard(stringResource(R.string.section_assistant)) {
-        Button(
-            onClick = { vm.requestAssistantRole(ctx) },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("settings_assistant_role"),
-        ) { Text(stringResource(R.string.assistant_button)) }
-        Text(
-            stringResource(if (state.assistantHeld) R.string.assistant_held else R.string.assistant_not_held),
-            color = Color(if (state.assistantHeld) Palette.OK else Palette.WARN),
-            fontSize = 13.sp,
-        )
-    }
-}
-
 /** Opens the nearest Settings screen; every step is wrapped so a missing activity never crashes. */
-private fun launchSettings(ctx: Context, vararg intents: Intent) {
+internal fun launchSettings(ctx: Context, vararg intents: Intent) {
     for (i in intents) {
         try {
             ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -413,7 +411,7 @@ private fun launchSettings(ctx: Context, vararg intents: Intent) {
     }
 }
 
-private fun appDetails(ctx: Context): Intent =
+internal fun appDetails(ctx: Context): Intent =
     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null))
 
 @Composable
@@ -426,12 +424,6 @@ fun SamsungChecklist(ctx: Context = LocalContext.current) {
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                 appDetails(ctx),
             )
-        }
-        ChecklistRow(stringResource(R.string.sam_battery_title), stringResource(R.string.sam_battery_why)) {
-            launchSettings(ctx, appDetails(ctx))
-        }
-        ChecklistRow(stringResource(R.string.sam_assistant_title), stringResource(R.string.sam_assistant_why)) {
-            launchSettings(ctx, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS), appDetails(ctx))
         }
         ChecklistRow(stringResource(R.string.sam_side_title), stringResource(R.string.sam_side_why)) {
             launchSettings(ctx, Intent(Settings.ACTION_SETTINGS), appDetails(ctx))
@@ -454,17 +446,68 @@ private fun ChecklistRow(title: String, why: String, onOpen: () -> Unit) {
     }
 }
 
+internal enum class UpdateState { UNKNOWN, UP_TO_DATE, READY }
+
+/** What the Mac offers against what is installed. No answer yet, or no build on the Mac, claims nothing. */
+internal fun updateState(release: AppRelease?, installedVersionCode: Int): UpdateState = when {
+    release == null || !release.available -> UpdateState.UNKNOWN
+    release.isNewerThan(installedVersionCode) -> UpdateState.READY
+    else -> UpdateState.UP_TO_DATE
+}
+
 @Composable
 private fun AboutSection(state: SettingsUiState, ctx: Context) {
     val version = remember {
         try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?" } catch (_: Exception) { "?" }
     }
+    val updater = AppHooks.updater
+    val none = remember { MutableStateFlow<AppRelease?>(null) }
+    val release by (updater?.release ?: none).collectAsState()
+    AboutCard(version, state.health, release, updater?.installedVersionCode ?: 0) { updater?.install(ctx) }
+}
+
+@Composable
+private fun AboutCard(version: String, health: ServerHealth?, release: AppRelease?, installedVersionCode: Int, onInstall: () -> Unit) {
+    val update = updateState(release, installedVersionCode)
     SectionCard(stringResource(R.string.section_about)) {
-        KeyValue(stringResource(R.string.about_version), version)
-        val h = state.health
-        if (h != null) {
-            val cli = if (h.cliVersion.isNotEmpty()) " · Claude ${h.cliVersion}" else ""
-            KeyValue(stringResource(R.string.about_mac), "${h.appVersion}$cli")
+        KeyValue(
+            stringResource(R.string.about_version),
+            if (update == UpdateState.UP_TO_DATE) stringResource(R.string.update_up_to_date, version) else version,
+        )
+        if (update == UpdateState.READY) UpdateRow(release?.versionName.orEmpty(), onInstall)
+        if (health != null) {
+            val cli = if (health.cliVersion.isNotEmpty()) " · Claude ${health.cliVersion}" else ""
+            KeyValue(stringResource(R.string.about_mac), "${health.appVersion}$cli")
         }
     }
+}
+
+@Composable
+private fun UpdateRow(versionName: String, onInstall: () -> Unit) {
+    OutlinedButton(
+        onClick = onInstall,
+        border = BorderStroke(1.5.dp, Color(Palette.OUTLINE)),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(Palette.ON_BG)),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("settings_update"),
+    ) {
+        Icon(Icons.Outlined.SystemUpdate, null, tint = Color(Palette.PRIMARY), modifier = Modifier.size(20.dp))
+        Text(
+            stringResource(R.string.update_ready, versionName),
+            fontSize = 15.sp,
+            modifier = Modifier.weight(1f).padding(start = 12.dp),
+        )
+    }
+}
+
+@Preview(widthDp = 360)
+@Composable
+private fun AboutUpdateReadyPreview() = AuxTheme {
+    AboutCard("0.3.1", null, AppRelease(available = true, versionCode = 12, versionName = "0.4.0"), 11) {}
+}
+
+@Preview(widthDp = 360, fontScale = 1.3f)
+@Composable
+private fun AboutUpToDatePreview() = AuxTheme {
+    val mac = ServerHealth(hostname = "mac", appVersion = "32.3.3", cliVersion = "2.1.358 (Claude Code)", now = "")
+    AboutCard("0.4.0", mac, AppRelease(available = true, versionCode = 12, versionName = "0.4.0"), 12) {}
 }

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- One send, from the tap to the chat -->
+    <string name="delivery_sending">Sending to the Mac…</string>
+    <string name="delivery_received_new">The Mac has it · starting %1$s…</string>
+    <string name="delivery_received_reply">The Mac has it · passing it to the chat…</string>
+    <string name="delivery_received_copy">The Mac has it · starting your copy…</string>
+    <string name="delivery_delivered_new">Started · waiting for the first reply</string>
+    <string name="delivery_delivered_reply">Delivered · waiting for the reply</string>
+    <string name="delivery_queued">The Mac is off · this will be sent when it is back</string>
+    <string name="delivery_failed">Not sent: %1$s</string>
+    <string name="delivery_failed_no_reason">Not sent: the Mac gave no reason. Try again.</string>
+    <string name="delivery_retry">Retry</string>
+    <string name="delivery_delete">Delete</string>
+    <string name="delivery_start_new">Start a new chat</string>
+    <string name="delivery_agent_unknown">the agent</string>
+    <plurals name="delivery_photos">
+        <item quantity="one">%1$d photo</item>
+        <item quantity="other">%1$d photos</item>
+    </plurals>
+
+    <!-- New chat -->
+    <string name="newchat_started">Chat started</string>
+    <string name="newchat_queued_default_model">The Mac is off · this will be sent when it is back, on the default model</string>
+    <string name="chat_starting">Starting %1$s on the Mac…</string>
+    <string name="chat_starting_new">Starting a new chat on the Mac…</string>
+
+    <!-- Copy of a chat -->
+    <string name="fork_chat">Fork this chat</string>
+    <string name="fork_chat_note">Makes a copy you can take in another direction. This chat stays as it is.</string>
+    <string name="fork_working">Making a copy on the Mac…</string>
+    <string name="fork_banner">Copy of “%1$s”. It starts on the Mac with your first message.</string>
+    <string name="state_copy_not_started">copy, not started</string>
+    <string name="conv_menu_open">Open</string>
+    <string name="conv_menu_more">More actions</string>
+
+    <!-- Home -->
+    <string name="home_update_hint">Version %1$s is ready · tap to install</string>
+
+    <!-- Microphone -->
+    <string name="recording_error_dismiss">Dismiss</string>
+</resources>

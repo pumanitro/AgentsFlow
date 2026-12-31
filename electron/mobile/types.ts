@@ -3,11 +3,13 @@ import type { ChatKind, Conversation, PinnedDivider, PinnedItemRef, PinnedTodo, 
 import type { NotificationsSnapshot } from '../../shared/notifications';
 import type { CodexSnapshot } from '../../shared/codex';
 import type { ClaudeAgentJsonRow, JobState } from '../claude-cli';
-import type { ApiErrorCode, FeedItem, MessageEntry, MessageSource, MobileApi, MobileScope, MobileSettings, MobileStatus, PairingOffer, ServerHealth } from '../../shared/mobile';
+import type { ApiErrorCode, FeedItem, MessageEntry, MessageSource, MobileApi, MobileScope, MobileSettings, MobileStatus, PairingOffer, SendOp, SendStage, ServerHealth } from '../../shared/mobile';
 
 export type ExecFn = (cmd: string, args: string[], timeoutMs: number) => Promise<{ code: number; stdout: string; stderr: string }>;
 export type LogFn = (msg: string, data?: Record<string, unknown>) => void;
 export type SendResult = { ok: true; via: 'open-chat' | 'headless' } | { ok: false; error: string };
+export type SendProgressInput = { clientId: string; op: SendOp; stage: SendStage; conversationId?: string; error?: string };
+export interface RawResponse { raw: true; status: number; headers: Record<string, string>; file: string }   // server.ts streams `file`
 
 /** Everything the gateway needs from the app, injected by main.ts; fakes in tests. */
 export interface GatewayDeps {
@@ -35,8 +37,14 @@ export interface GatewayDeps {
   setPinned(id: string, pinned: boolean): void;                       // persists AND broadcasts to the renderer
   /** Switch a running chat's model (`''` = Default) and record it on the conversation; rejects when it could not be sent. */
   setModel?: (conv: Conversation, alias: string) => Promise<void>;
-  spawn(req: { dir: TrackedDirectory; prompt: string; title?: string; chatKind: ChatKind; model?: string; contract?: RunContract }):
+  spawn(req: { dir: TrackedDirectory; prompt: string; title?: string; chatKind: ChatKind; model?: string; contract?: RunContract;
+    onCreated?: (conversationId: string) => void }):                  // called as soon as the chat's row exists, long before spawn resolves
     Promise<{ conversationId: string; sessionId: string; daemonShort: string }>;
+  appReleaseDir?: string;                                             // absent ⇒ no release is offered
+  /** The desktop Fork button's logic; rejects with ForkRefused (electron/fork-conversation.ts). */
+  fork?: (conversationId: string) => Promise<{ conversationId: string; reused: boolean }>;
+  /** Starts a copy that has not run yet; rejects with an Error whose message is the reason. */
+  startFork?: (conv: Conversation, prompt: string) => Promise<{ sessionId: string; daemonShort: string }>;
   notifications: { snapshot(): NotificationsSnapshot; dismiss(id: string): void } | null;
   codexSnapshot?: (id: string) => Promise<CodexSnapshot>;
   listSkills?: (dir: TrackedDirectory) => Promise<SlashCommand[]>;   // optional like codexSnapshot: tests / older wiring omit it ⇒ no skills
@@ -101,4 +109,5 @@ export interface ApiContext {
   tailer: Tailer; heartbeat: Heartbeat; cliVersion: () => string; health: () => ServerHealth;
   pairUrl: () => string; fingerprint: () => string; sttKey: () => string | null;
   noteSent: (conversationId: string, text: string, source: MessageSource) => void;   // lets the tailer tag the next matching user entry with its source
+  progress: (deviceId: string | undefined, p: SendProgressInput) => void;            // no-op without a device or a socket
 }

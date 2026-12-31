@@ -10,10 +10,12 @@ import * as path from 'path';
 import type { Conversation } from '../../shared/types';
 import type { MessageEntry, MessageSource, MobileSettings, MobileStatus, PairingOffer, ServerHealth, TailnetInfo } from '../../shared/mobile';
 import { detailOf, deviceInfo, registerRoutes, summarise } from './api';
+import { registerAppRoutes } from './app-update';
 import { createAuthService } from './auth';
 import { readMobileEnv } from './dev-mode';
 import { normalizePublicUrl, createDeviceStore } from './devices';
 import { createEventHub, type EventHub } from './events';
+import { registerForkRoutes } from './fork-routes';
 import { createHeartbeat } from './heartbeat';
 import { createIdempotencyCache } from './idempotency';
 import { createLiveVoice } from './live';
@@ -183,10 +185,13 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
   const ctx: ApiContext = {
     deps, server, auth, devices, idem, feed, tailer, heartbeat,
     cliVersion: () => cliVersion, health, pairUrl, fingerprint, sttKey, noteSent,
+    progress: (deviceId, p) => { if (deviceId) hub?.sendToDevice(deviceId, { type: 'send.progress', ...p, at: new Date(now()).toISOString() }); },
   };
-  registerRoutes(ctx);
-
   let hub: EventHub | null = null;
+  registerRoutes(ctx);
+  registerForkRoutes(ctx);
+  registerAppRoutes(ctx);
+
   const live = createLiveVoice({ ctx, sendToDevice: (deviceId, ev) => hub?.sendToDevice(deviceId, ev) });
   const watcher = createOutcomeWatcher({
     feed,

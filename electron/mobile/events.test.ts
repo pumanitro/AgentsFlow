@@ -8,6 +8,7 @@ import type { ConversationDetail, ConversationSummary, FeedItem, MessageEntry, S
 import type { UserNotification } from '../../shared/notifications';
 import type { ApiContext, DeviceRecord, GatewayDeps } from './types';
 import { createEventHub } from './events';
+import { createTailer } from './transcript-tailer';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,7 +31,7 @@ const summary = (id: string, title = id): ConversationSummary => ({
   provider: 'claude', chatKind: 'chat', createdAt: '', updatedAt: '', hasSession: true,
 });
 
-function setup(o: { feedSize?: number; notifications?: UserNotification[] } = {}) {
+function setup(o: { feedSize?: number; notifications?: UserNotification[]; realTailer?: boolean; fork?: string } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-events-'));
   const file = path.join(tmp, 't.jsonl');
   fs.writeFileSync(file, '{"a":1}\n');
@@ -45,7 +46,7 @@ function setup(o: { feedSize?: number; notifications?: UserNotification[] } = {}
   let notifs = o.notifications ?? [];
   const deps = {
     store: {
-      getConversation: (id: string) => ({ id, sessionId: `s-${id}`, directoryPath: tmp, provider: 'claude' }),
+      getConversation: (id: string) => ({ id, sessionId: `s-${id}`, directoryPath: tmp, provider: 'claude', ...(id === o.fork ? { forkFromSessionId: 's-original' } : {}) }),
       getConversations: () => [], getDirectories: () => [], getPinnedOrder: () => [],
     },
     findTranscript: (_cwd: string, sid: string) => transcriptFor(sid.replace(/^s-/, '')),
@@ -57,7 +58,7 @@ function setup(o: { feedSize?: number; notifications?: UserNotification[] } = {}
     deps,
     devices: { setCursor: (id: string, seq: number) => { cursors.push([id, seq]); } },
     feed: { after: (s: number) => feed.filter((f) => f.seq > s), latestSeq: () => feed.length },
-    tailer: {
+    tailer: o.realTailer ? createTailer({ intervalMs: 20, log: () => {} }) : {
       subscribe: (id: string, _f: string, from: number, cb: (e: MessageEntry[], end: number) => void) => { tailSubs.push({ id, from, cb }); },
       unsubscribe: (id: string) => { tailUnsubs.push(id); },
       stop: () => {},
@@ -165,6 +166,91 @@ test('a conversation without a transcript yet is retried until the file appears'
   ready = true;
   await sleep(1150);
   assert.equal(t.tailSubs.length, 1);
+  t.hub.close();
+});
+
+const line = (uuid: string, type: 'user' | 'assistant', text: string) =>
+  JSON.stringify({ type, uuid, timestamp: '2026-12-28T10:00:00.000Z', message: { role: type, content: [{ type: 'text', text }] } }) + '\n';
+const pushed = (ws: FakeSocket) => ws.sent.flatMap((e) => (e.type === 'messages.appended' ? e.entries.map((x) => x.id) : []));
+
+test('a transcript that appears after the subscribe is sent from its start, once, and then followed', async () => {
+  const t = setup({ realTailer: true });
+  const late = t.file + '.late';
+  t.setTranscript(() => (fs.existsSync(late) ? late : null));
+  const ws = t.connect();
+  ws.msg({ type: 'hello', lastSeq: 5, subscribe: ['new'] });
+  fs.writeFileSync(late, line('u1', 'user', 'hello') + line('a1', 'assistant', 'hi'));
+  await sleep(1150);
+  assert.deepEqual(pushed(ws), ['u1:0', 'a1:0']);
+  const first = ws.sent.find((e) => e.type === 'messages.appended') as Extract<ServerEvent, { type: 'messages.appended' }>;
+  assert.equal(first.end, fs.statSync(late).size);
+  assert.equal(first.entries[0].source, 'phone', 'tagged like every other push');
+  fs.appendFileSync(late, line('a2', 'assistant', 'more'));
+  await sleep(1150);
+  assert.deepEqual(pushed(ws), ['u1:0', 'a1:0', 'a2:0']);
+  t.hub.close();
+});
+
+test('a line half written when the transcript appears is sent when it is complete', async () => {
+  const t = setup({ realTailer: true });
+  const late = t.file + '.late';
+  t.setTranscript(() => (fs.existsSync(late) ? late : null));
+  const ws = t.connect();
+  ws.msg({ type: 'hello', lastSeq: 5, subscribe: ['new'] });
+  const a = line('a1', 'assistant', 'hi');
+  fs.writeFileSync(late, line('u1', 'user', 'hello') + a.slice(0, 30));
+  await sleep(1150);
+  assert.deepEqual(pushed(ws), ['u1:0']);
+  fs.appendFileSync(late, a.slice(30));
+  await sleep(100);
+  assert.deepEqual(pushed(ws), ['u1:0', 'a1:0']);
+  t.hub.close();
+});
+
+test('a started fork: its history is not pushed, only what comes after', async () => {
+  const t = setup({ realTailer: true, fork: 'copy' });
+  const late = t.file + '.late';
+  t.setTranscript(() => (fs.existsSync(late) ? late : null));
+  const ws = t.connect();
+  ws.msg({ type: 'hello', lastSeq: 5, subscribe: ['copy'] });
+  fs.writeFileSync(late, line('u1', 'user', 'old') + line('a1', 'assistant', 'old'));
+  await sleep(1150);
+  assert.deepEqual(pushed(ws), []);
+  fs.appendFileSync(late, line('a2', 'assistant', 'new'));
+  await sleep(100);
+  assert.deepEqual(pushed(ws), ['a2:0']);
+  t.hub.close();
+});
+
+test('a transcript that exists at subscribe time: no history, no gap, also when its last line is half written', async () => {
+  const t = setup({ realTailer: true });
+  const a = line('a1', 'assistant', 'hi');
+  fs.writeFileSync(t.file, line('u1', 'user', 'hello') + a.slice(0, 30));
+  const ws = t.connect();
+  ws.msg({ type: 'hello', lastSeq: 5, subscribe: ['c1'] });
+  fs.appendFileSync(t.file, a.slice(30));
+  await sleep(1150);
+  assert.deepEqual(pushed(ws), ['a1:0']);
+  t.hub.close();
+});
+
+test('a phone that waited still gets the start when another one began the tail first', async () => {
+  const t = setup({ realTailer: true });
+  const late = t.file + '.late';
+  t.setTranscript(() => (fs.existsSync(late) ? late : null));
+  const waited = t.connect(device('A'));
+  waited.msg({ type: 'hello', lastSeq: 5, subscribe: ['new'] });
+  fs.writeFileSync(late, line('u1', 'user', 'hello'));
+  const second = t.connect(device('B'));
+  second.msg({ type: 'hello', lastSeq: 5, subscribe: ['new'] });
+  fs.appendFileSync(late, line('a1', 'assistant', 'hi'));
+  await sleep(1150);
+  assert.deepEqual(pushed(waited), ['u1:0', 'a1:0']);
+  assert.deepEqual(pushed(second), ['a1:0']);
+  fs.appendFileSync(late, line('a2', 'assistant', 'more'));
+  await sleep(100);
+  assert.deepEqual(pushed(waited), ['u1:0', 'a1:0', 'a2:0']);
+  assert.deepEqual(pushed(second), ['a1:0', 'a2:0']);
   t.hub.close();
 });
 

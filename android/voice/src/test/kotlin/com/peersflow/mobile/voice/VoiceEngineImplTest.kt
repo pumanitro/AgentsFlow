@@ -1,5 +1,6 @@
 package com.peersflow.mobile.voice
 
+import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.SttProvider
 import com.peersflow.mobile.wire.SttResult
@@ -14,11 +15,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -93,11 +96,28 @@ class VoiceEngineImplTest {
         val file = Recording("openai-file")
         val onDevice = Recording("on-device")
         val disabled = VoiceEngineImpl(live, file, onDevice, null, null, { null }, { true }, scope, liveEnabled = { false })
-        assertEquals("openai-file", disabled.listen(SttConfig(), TestAudio.ListSource(emptyList())) {}.finish().provider)
+        assertEquals("openai-file", disabled.listen(SttConfig(), TestAudio.ListSource(TestAudio.numbered(40))) {}.finish().provider)
         val offline = engine(live, file, onDevice, online = false)
-        assertEquals("on-device", offline.listen(SttConfig(), TestAudio.ListSource(emptyList())) {}.finish().provider)
+        assertEquals("on-device", offline.listen(SttConfig(), TestAudio.ListSource(TestAudio.numbered(40))) {}.finish().provider)
         val normal = engine(live, file, onDevice)
-        assertEquals("openai-live", normal.listen(SttConfig(), TestAudio.ListSource(emptyList())) {}.finish().provider)
+        assertEquals("openai-live", normal.listen(SttConfig(), TestAudio.ListSource(TestAudio.numbered(40))) {}.finish().provider)
+    }
+
+    @Test
+    fun nothingRecordedIsNeverSentAndSaysWhy() = runBlocking {
+        val file = Recording("openai-file")
+        suspend fun why(source: AudioSource): String {
+            val h = engine(null, file).listen(SttConfig(), source) {}
+            delay(100)
+            return runCatching { h.finish() }.exceptionOrNull()!!.message!!
+        }
+        val broken = object : AudioSource {
+            override val sampleRate = 24000
+            override fun frames() = flow<ShortArray> { error("recording refused") }
+        }
+        assertTrue(why(TestAudio.ListSource(TestAudio.numbered(3))).startsWith("That was too short"))
+        assertTrue(why(broken).startsWith("The microphone did not start"))
+        assertTrue(why(TestAudio.ListSource(TestAudio.frames(TestAudio.silence(1000)))).startsWith("The microphone gave no sound"))
     }
 
     @Test

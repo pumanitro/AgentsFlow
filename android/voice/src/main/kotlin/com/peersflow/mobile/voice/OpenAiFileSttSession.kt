@@ -69,11 +69,17 @@ internal class OpenAiFileSttSession(
         val response = try {
             client.newCall(request).await()
         } catch (e: IOException) {
-            throw SttUnavailable("file transcription failed: ${Redact.text(e.message)}")
+            throw SttUnavailable("file transcription failed: ${Redact.text(e.message)}").apply {
+                userMessage = "No connection to cloud speech. Check the internet, then try again."
+            }
         }
         val text = response.use { r ->
             val raw = r.body?.string().orEmpty()
-            if (!r.isSuccessful) throw SttUnavailable("file transcription HTTP ${r.code}: ${Redact.text(raw.take(300))}")
+            if (!r.isSuccessful) {
+                log.log("openai-file: HTTP ${r.code}: ${Redact.text(raw.take(300))}")
+                val why = Redact.text(reason(raw))
+                throw SttUnavailable("OpenAI did not accept the recording (${r.code}): $why", r.code).apply { reason = why }
+            }
             raw
         }
         val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
@@ -84,6 +90,11 @@ internal class OpenAiFileSttSession(
             ?: (obj["language"] as? JsonPrimitive)?.contentOrNull
         return SttResult(transcript.trim(), language, "openai-file", pcm.size * 1000L / config.sampleRate)
     }
+
+    /** The sentence inside OpenAI's error JSON; the user may read it. */
+    private fun reason(raw: String): String = runCatching {
+        ((json.parseToJsonElement(raw).jsonObject["error"] as JsonObject)["message"] as JsonPrimitive).contentOrNull
+    }.getOrNull()?.take(160) ?: "no reason given"
 
     override fun cancel() {
         cancelled = true

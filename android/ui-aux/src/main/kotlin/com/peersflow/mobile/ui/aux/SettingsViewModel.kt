@@ -30,7 +30,7 @@ data class SettingsUiState(
     val peers: List<PeerSummary> = emptyList(),
     val connection: ConnectionState = ConnectionState.UNPAIRED,
     val health: ServerHealth? = null,
-    val assistantHeld: Boolean = false,
+    val setup: HiLisaSetup = HiLisaSetup(),
     val wakeStatus: WakeStatus = WakeStatus.OFF,
     val vocabularyCount: Int = 0,
     val effectiveVoicePeer: PeerSummary? = null,
@@ -45,7 +45,7 @@ class SettingsViewModel(
     private val roleHeld: (Context) -> Boolean = { false },
 ) : ViewModel() {
 
-    private val held = MutableStateFlow(false)
+    private val setup = MutableStateFlow(HiLisaSetup())
     private val wake = MutableStateFlow(WakeStatus.OFF)
     private val _unpaired = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val unpaired: SharedFlow<Unit> = _unpaired.asSharedFlow()
@@ -59,8 +59,8 @@ class SettingsViewModel(
         )
     }
 
-    val state: StateFlow<SettingsUiState> = combine(core, voice.vocabulary, held, wake) { c, vocab, h, w ->
-        c.copy(vocabularyCount = vocab.size, assistantHeld = h, wakeStatus = w)
+    val state: StateFlow<SettingsUiState> = combine(core, voice.vocabulary, setup, wake) { c, vocab, su, w ->
+        c.copy(vocabularyCount = vocab.size, setup = su, wakeStatus = w)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())
 
     fun setVoicePeer(id: String?) = session.updatePrefs { it.copy(voicePeerId = id) }
@@ -92,8 +92,15 @@ class SettingsViewModel(
     }
 
     fun requestAssistantRole(ctx: Context) = roleRequester(ctx)
-    fun refreshRole(ctx: Context) {
-        held.value = roleHeld(ctx)
+    fun refreshSetup(ctx: Context) {
+        setup.value = HiLisaSetup.read(ctx, roleHeld(ctx))
+    }
+
+    /** A permission was answered: the wake word may be able to start now. */
+    fun setupChanged(ctx: Context) {
+        VoiceHooks.syncWake?.invoke(ctx)
+        refreshSetup(ctx)
+        refreshWake(ctx)
     }
 
     companion object {

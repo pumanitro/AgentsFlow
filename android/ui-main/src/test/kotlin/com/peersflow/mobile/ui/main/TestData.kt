@@ -2,7 +2,10 @@ package com.peersflow.mobile.ui.main
 
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.Delivery
+import com.peersflow.mobile.wire.DeliveryStage
 import com.peersflow.mobile.wire.PeerSummary
+import com.peersflow.mobile.wire.SendOps
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.fakes.InMemoryConversationRepository
 
@@ -17,6 +20,19 @@ internal fun conv(
     pinned = pinned, createdAt = "2026-10-28T10:00:00Z", updatedAt = "2026-10-28T10:00:00Z", delegatedBy = delegatedBy,
 )
 
+internal fun delivery(
+    clientId: String,
+    stage: DeliveryStage = DeliveryStage.SENDING,
+    op: String = SendOps.REPLY,
+    conversationId: String? = "c1",
+    peerId: String? = null,
+    text: String = "hello",
+    starting: Boolean = false,
+    error: String? = null,
+    notRunning: Boolean = false,
+    imageCount: Int = 0,
+) = Delivery(clientId, op, conversationId, peerId, text, "phone", stage, starting, error, notRunning, createdAt = 1, imageCount = imageCount)
+
 internal fun peer(id: String) = PeerSummary(id = id, name = "Peer $id", path = "/tmp/$id")
 
 /** Wraps the `:wire` in-memory repo so a test can script what each command answers. */
@@ -30,6 +46,40 @@ internal class ScriptedRepo(
     override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
         sends += Triple(id, text, source)
         return sendResult
+    }
+
+    /** Set to keep a send, a start or a fork waiting until the test completes it, like a slow Mac. */
+    var hold: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    /** Calls that ran to their end (a cancelled one does not). */
+    var finished = 0
+
+    // The overloads with a clientId are the ones the screens call; `by base` would bypass the recording.
+    override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>, clientId: String): SendResult {
+        base.clientIds += clientId
+        sends += Triple(id, text, source)
+        hold?.await()
+        finished++
+        return sendResult
+    }
+
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String): SendResult {
+        base.clientIds += clientId
+        val r = startChat(peerId, prompt, kind, spokenAt, source, model)
+        hold?.await()
+        finished++
+        return r
+    }
+
+    var retryResult: SendResult = SendResult.Sent(null)
+    override suspend fun retryDelivery(clientId: String): SendResult {
+        base.retryDelivery(clientId)
+        hold?.await()
+        return retryResult
+    }
+
+    override suspend fun fork(id: String): com.peersflow.mobile.wire.ForkResult {
+        hold?.await()
+        return base.fork(id)
     }
 
     override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult {

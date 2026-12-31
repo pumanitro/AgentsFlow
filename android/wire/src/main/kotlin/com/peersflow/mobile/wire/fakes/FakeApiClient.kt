@@ -2,10 +2,14 @@ package com.peersflow.mobile.wire.fakes
 
 import com.peersflow.mobile.wire.AnswerRequest
 import com.peersflow.mobile.wire.ApiResult
+import com.peersflow.mobile.wire.AppRelease
+import com.peersflow.mobile.wire.AppTicketResponse
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.FeedItem
+import com.peersflow.mobile.wire.ForkRequest
+import com.peersflow.mobile.wire.ForkResponse
 import com.peersflow.mobile.wire.LiveCloseResponse
 import com.peersflow.mobile.wire.LiveSessionCreateRequest
 import com.peersflow.mobile.wire.LiveSessionCreateResponse
@@ -184,6 +188,21 @@ class FakeApiClient(
         liveStatusCalls += id
         return liveStatusAnswers[id] ?: liveStatusDefault ?: answer { LiveSessionStatus(id = id, state = "ready") }
     }
+
+    /** Fork and app update: what they answer, and every fork asked for as (conversation id, request). */
+    val forks = mutableListOf<Pair<String, ForkRequest>>()
+    var forkResponse: ForkResponse = ForkResponse(conversationId = "fake-fork", title = "Fake fork")
+    var release: AppRelease = AppRelease()
+    var ticket: AppTicketResponse = AppTicketResponse(url = "http://fake-mac/api/v1/app/download/fake")
+
+    override suspend fun fork(id: String, req: ForkRequest): ApiResult<ForkResponse> = answer {
+        forks += id to req
+        forkResponse
+    }
+
+    override suspend fun appLatest(): ApiResult<AppRelease> = answer { release }
+
+    override suspend fun appTicket(): ApiResult<AppTicketResponse> = answer { ticket }
 
     override suspend fun probe(): ConnectionState = probeState
 

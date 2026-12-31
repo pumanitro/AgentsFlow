@@ -11,6 +11,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { MessageEntry, MessageSource, MessagesPage } from '../../shared/mobile';
+import { classifyUserText, MACHINE_BODY_MAX } from './machine-messages';
 import type { LogFn, Tailer } from './types';
 
 const CHUNK = 256 * 1024;
@@ -42,7 +43,7 @@ export function readableUserText(text: string): string {
 // (<task-notification><task-id>…<summary>Agent "x" finished</summary><result>…).
 // The phone shows one short line instead: 'Agent "x" finished · completed'.
 // Returns null when the text is not such a notification.
-const TAG = (t: string, name: string): string =>
+export const TAG = (t: string, name: string): string =>
   new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(t)?.[1]?.trim() ?? '';
 export function noticeText(text: string): string | null {
   const t = text.trim();
@@ -110,6 +111,41 @@ function toolResultText(content: unknown): string {
 interface ParsedLine { text: string; offset: number }
 type Tagged = { entry: MessageEntry; line: number };
 
+/** Entries of one text written into the chat as a user turn: the user's own words, or what a machine reported. */
+function userTextEntries(raw: string, id: string, at: string, o: { compact?: boolean; sources?: Map<string, MessageSource> }): MessageEntry[] {
+  const c = classifyUserText(raw, { compact: o.compact });
+  if (c.kind === 'drop') return [];
+  if (c.kind === 'human') {
+    const entry: MessageEntry = { id, kind: 'user.text', at, text: c.text };
+    const src = o.sources?.get(normaliseText(raw));
+    if (src) entry.source = src;
+    return [entry];
+  }
+  return c.items.map((m, n) => {
+    const entry: MessageEntry = {
+      id: n === 0 ? id : `${id}.${n}`,
+      kind: m.type === 'task' ? 'notice' : 'machine',
+      at,
+      text: m.from ? `${m.from}: ${m.summary}` : m.summary,
+      machine: m,
+    };
+    // A cut body ends in '…' at the limit (one shorter when an emoji sat on the cut).
+    if (m.body && m.body.length >= MACHINE_BODY_MAX - 1 && m.body.endsWith('…')) entry.truncated = true;
+    return entry;
+  });
+}
+
+/** What reached a busy agent mid-turn: Claude Code stores it as an attachment, not as a user line. */
+function queuedCommand(e: any): { text: string; human: boolean; at: string } | null {
+  const a = e?.type === 'attachment' && e.isSidechain !== true ? e.attachment : null;
+  if (a?.type !== 'queued_command') return null;
+  const origin = a.origin?.kind;
+  const human = origin === 'human' || a.humanTurn === true;
+  if (!human && origin !== 'task-notification' && origin !== 'peer') return null;
+  const at = [e.timestamp, a.timestamp].find((t) => typeof t === 'string') ?? '';
+  return { text: toolResultText(a.prompt), human, at };
+}
+
 /** Core parser: entries tagged with the index of the line that produced them. */
 function parseTagged(lines: string[], sources?: Map<string, MessageSource>): Tagged[] {
   const out: Tagged[] = [];
@@ -119,10 +155,19 @@ function parseTagged(lines: string[], sources?: Map<string, MessageSource>): Tag
     if (!raw || raw[0] !== '{') continue;
     let e: any;
     try { e = JSON.parse(raw); } catch { continue; }
-    if (!e || (e.type !== 'user' && e.type !== 'assistant')) continue;
+    if (!e) continue;
+    const uuid: string = typeof e.uuid === 'string' && e.uuid ? e.uuid : `noid-${li}`;
+    const queued = queuedCommand(e);
+    if (queued) {
+      const entries = userTextEntries(queued.text, `${uuid}:0`, queued.at, { sources })
+        .filter((x) => queued.human || x.machine);
+      if (entries.length > 0) run = null;
+      for (const entry of entries) out.push({ entry, line: li });
+      continue;
+    }
+    if (e.type !== 'user' && e.type !== 'assistant') continue;
     if (e.type === 'user' && e.isMeta) continue;
     const at: string = typeof e.timestamp === 'string' ? e.timestamp : '';
-    const uuid: string = typeof e.uuid === 'string' && e.uuid ? e.uuid : `noid-${li}`;
     const rawContent = e.message?.content;
     const parts: any[] = typeof rawContent === 'string' ? [{ type: 'text', text: rawContent }]
       : Array.isArray(rawContent) ? rawContent : [];
@@ -150,14 +195,9 @@ function parseTagged(lines: string[], sources?: Map<string, MessageSource>): Tag
       const id = `${uuid}:${i}`;
       if (e.type === 'user') {
         if (p.type === 'text' && typeof p.text === 'string') {
-          const notice = noticeText(p.text);
-          if (notice) { out.push({ entry: { id, kind: 'notice', at, text: notice }, line: li }); return; }
-          const clean = stripHarnessBlocks(p.text);
-          if (!clean) return;
-          const entry: MessageEntry = { id, kind: 'user.text', at, text: readableUserText(clean) };
-          const src = sources?.get(normaliseText(p.text));
-          if (src) entry.source = src;
-          out.push({ entry, line: li });
+          for (const entry of userTextEntries(p.text, id, at, { compact: e.isCompactSummary === true, sources })) {
+            out.push({ entry, line: li });
+          }
         } else if (p.type === 'tool_result') {
           const full = toolResultText(p.content);
           const entry: MessageEntry = { id, kind: 'tool_result', at, text: full.slice(0, TOOL_RESULT_MAX) };
@@ -297,28 +337,44 @@ export function hasUserTextAfter(file: string, from: number, text: string): bool
   const matches = (s: string): boolean => s.includes(needle) || normaliseText(s).includes(needleFlat);
   const { entries } = readAppended(file, from);
   if (entries.some((e) => (e.kind === 'user.text' || e.kind === 'tool_result') && matches(e.text))) return true;
+  const typed = typedTextsAfter(file, from);
   // A chat that is mid-turn does not write a user line for typed input: Claude
   // queues it ({"type":"queue-operation","operation":"enqueue","content":…})
   // and absorbs it later. That IS accepted — missing it made the phone retype
   // the message dozens of times and report "Not sent" (2026-11-06).
-  return queuedTextsAfter(file, from).some(matches);
+  if (typed.enqueued.some(matches)) return true;
+  // The entries above hold the text as the phone shows it. A sent message that
+  // looks like machine markup is shown differently, so compare what was stored
+  // too, whole text only: an agent quoting the message is no proof of delivery.
+  return typed.stored.some((s) => normaliseText(s) === needleFlat);
 }
 
-function queuedTextsAfter(file: string, from: number): string[] {
+/** Raw texts after `from`: queued by the CLI (`enqueued`), and stored as a user turn (`stored`). */
+function typedTextsAfter(file: string, from: number): { enqueued: string[]; stored: string[] } {
+  const out = { enqueued: [] as string[], stored: [] as string[] };
   let size: number;
-  try { size = fs.statSync(file).size; } catch { return []; }
+  try { size = fs.statSync(file).size; } catch { return out; }
   let start = Math.max(0, from);
   if (size < start) start = 0;
-  if (size === start) return [];
+  if (size === start) return out;
   let raw: string;
-  try { raw = readRange(file, start, size - start).toString('utf8'); } catch { return []; }
-  const out: string[] = [];
+  try { raw = readRange(file, start, size - start).toString('utf8'); } catch { return out; }
   for (const l of raw.split('\n')) {
-    if (!l.includes('"queue-operation"') || !l.includes('"enqueue"')) continue;
-    try {
-      const d = JSON.parse(l) as { type?: string; operation?: string; content?: unknown };
-      if (d.type === 'queue-operation' && d.operation === 'enqueue' && typeof d.content === 'string') out.push(d.content);
-    } catch { /* partial line */ }
+    if (!l.includes('"queue-operation"') && !l.includes('"queued_command"') && !l.includes('"user"')) continue;
+    let d: any;
+    try { d = JSON.parse(l); } catch { continue; /* partial line */ }
+    if (d?.type === 'queue-operation') {
+      if (d.operation === 'enqueue' && typeof d.content === 'string') out.enqueued.push(d.content);
+    } else if (d?.type === 'user' && !d.isMeta && d.isSidechain !== true) {
+      const content = d.message?.content;
+      if (typeof content === 'string') out.stored.push(content);
+      else if (Array.isArray(content)) {
+        for (const p of content) if (p?.type === 'text' && typeof p.text === 'string') out.stored.push(p.text);
+      }
+    } else {
+      const queued = queuedCommand(d);
+      if (queued?.human) out.stored.push(queued.text);
+    }
   }
   return out;
 }

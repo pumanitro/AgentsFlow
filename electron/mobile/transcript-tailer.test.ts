@@ -267,3 +267,95 @@ test('task-notification becomes a one-line notice; system-reminder is stripped',
   assert.equal(noticeText('hello'), null);
   assert.equal(stripHarnessBlocks('hi <system-reminder>x\ny</system-reminder>'), 'hi');
 });
+
+describe('machine messages and mid-turn user messages', () => {
+  const MACHINE = path.join(FIXTURES, 'transcript-machine.jsonl');
+  const EXPECTED: [string, string, string][] = [
+    ['m1:0', 'user.text', 'build the demo page'],
+    ['m2:0', 'machine', 'demo-a: The first demo part is done.'],
+    ['m2:0.1', 'machine', 'demo-b: Starting the second part now.'],
+    ['m2:0.2', 'machine', 'demo-c: is idle'],
+    ['m3:0', 'user.text', 'also add a footer'],
+    ['m4:0', 'user.text', 'match this picture\n[image]'],
+    ['m6:0', 'notice', 'Agent "Draw the logo" finished · completed'],
+    ['m7:0', 'machine', 'Demo peer: The port is free again.'],
+    ['m11:0', 'machine', 'Earlier messages were summarised to save space'],
+    ['m13:0', 'machine', 'You stopped the agent'],
+    ['m14:0', 'assistant.text', 'The demo page is ready.'],
+  ];
+  const all = (sources?: Map<string, 'voice'>): MessageEntry[] =>
+    entriesFromJsonl(fs.readFileSync(MACHINE, 'utf8').split('\n'), sources);
+  const queued = (uuid: string, prompt: unknown, kind: string, extra: object = {}): object =>
+    ({ type: 'attachment', uuid, timestamp: 't', attachment: { type: 'queued_command', prompt, commandMode: 'prompt', origin: { kind }, ...extra } });
+
+  test('the whole fixture', () => {
+    assert.deepEqual(all().map((e) => [e.id, e.kind, e.text]), EXPECTED);
+  });
+  test('three teammate blocks give three entries carrying who, summary and body', () => {
+    const three = all().filter((e) => e.id.startsWith('m2:'));
+    assert.deepEqual(three.map((e) => e.id), ['m2:0', 'm2:0.1', 'm2:0.2']);
+    assert.deepEqual(JSON.parse(JSON.stringify(three.map((e) => e.machine))), [
+      { type: 'idle', from: 'demo-a', summary: 'The first demo part is done.', body: 'The first demo part is done.\n\nTwo files changed.' },
+      { type: 'teammate', from: 'demo-b', summary: 'Starting the second part now.' },
+      { type: 'idle', from: 'demo-c', summary: 'is idle' },
+    ]);
+    assert.ok(three.every((e) => e.at === '2026-12-24T08:02:00.000Z' && e.truncated === undefined));
+  });
+  test('a task notice keeps its result in machine', () => {
+    assert.deepEqual(all().find((e) => e.kind === 'notice')?.machine,
+      { type: 'task', summary: 'Agent "Draw the logo" finished · completed', body: 'The logo is ready.' });
+  });
+  test('a human queued line is a user message, with its source', () => {
+    const e = all(new Map([['also add a footer', 'voice' as const]])).find((x) => x.id === 'm3:0');
+    assert.equal(e?.kind, 'user.text');
+    assert.equal(e?.source, 'voice');
+    assert.equal(e?.machine, undefined);
+  });
+  test('humanTurn alone is enough; time falls back to the attachment', () => {
+    const [e] = entriesFromJsonl([JSON.stringify({ type: 'attachment', uuid: 'h',
+      attachment: { type: 'queued_command', prompt: 'and this', humanTurn: true, timestamp: 'inner' } })]);
+    assert.deepEqual([e?.id, e?.kind, e?.text, e?.at], ['h:0', 'user.text', 'and this', 'inner']);
+  });
+  test('a memory-observer queued line gives nothing', () => {
+    assert.deepEqual(entriesFromJsonl([JSON.stringify(queued('o', 'noted something', 'unclassified', { isMeta: true }))]), []);
+  });
+  test('a compaction line flagged only by isCompactSummary gives one machine entry', () => {
+    const e = entriesFromJsonl([JSON.stringify({ type: 'user', uuid: 'c', isCompactSummary: true, message: { content: 'Notes.' } })]);
+    assert.deepEqual(e.map((x) => [x.id, x.kind, x.machine?.type]), [['c:0', 'machine', 'compact']]);
+  });
+  test('a cut body is marked truncated', () => {
+    const [e] = entriesFromJsonl([JSON.stringify({ type: 'user', uuid: 'b', message: { content: `<agent-message from="a">${'x'.repeat(7000)}</agent-message>` } })]);
+    assert.equal(e.truncated, true);
+    assert.equal(e.machine?.body?.length, 6000);
+  });
+  test('a page boundary never splits the entries of one line', () => {
+    for (const limit of [1, 2, 3, 4, 5, 9]) {
+      const pages: string[][] = [];
+      let before: number | undefined;
+      for (let guard = 0; guard < 30; guard++) {
+        const p = readMessagesPage(MACHINE, { limit, before });
+        pages.unshift(p.entries.map((e) => e.id));
+        if (!p.hasMore) break;
+        before = p.cursor;
+      }
+      assert.deepEqual(pages.flat(), EXPECTED.map((x) => x[0]), `limit ${limit}`);
+      assert.equal(pages.filter((ids) => ids.some((id) => id.startsWith('m2:'))).length, 1, `limit ${limit}`);
+    }
+  });
+  test('hasUserTextAfter sees a human queued line, not a machine one', () => {
+    const file = path.join(TMP, 'queued-attachment.jsonl');
+    fs.writeFileSync(file, line(queued('q1', 'please also check the logo', 'human')) + line(queued('q2', 'observer words', 'unclassified')));
+    assert.equal(hasUserTextAfter(file, 0, 'please also  check the logo'), true);
+    assert.equal(hasUserTextAfter(file, 0, 'observer words'), false);
+    assert.equal(hasUserTextAfter(file, fs.statSync(file).size, 'please also check the logo'), false);
+  });
+  test('hasUserTextAfter still finds a sent text that merely looks like machine markup', () => {
+    const file = path.join(TMP, 'lookalike.jsonl');
+    const sent = 'This session is being continued from a previous conversation, why do I see that?';
+    const pasted = 'read <pasted_content id="1">\nalpha\n</pasted_content> now';
+    fs.writeFileSync(file, line({ type: 'user', uuid: 'l1', message: { content: sent } })
+      + line({ type: 'user', uuid: 'l2', message: { content: [{ type: 'text', text: pasted }] } }));
+    assert.equal(hasUserTextAfter(file, 0, sent), true);
+    assert.equal(hasUserTextAfter(file, 0, pasted), true);
+  });
+});

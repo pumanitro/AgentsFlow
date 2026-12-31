@@ -1,5 +1,6 @@
 package com.peersflow.mobile.ui.main
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -20,19 +21,25 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peersflow.mobile.wire.ConvStates
 import com.peersflow.mobile.wire.Palette
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -129,8 +136,9 @@ internal fun Pill(text: String, color: Color, modifier: Modifier = Modifier, fil
 }
 
 /** String resource of the plain word for a chat's state (see the states table in the chat top bar). */
-internal fun stateWordRes(state: String, pinned: Boolean): Int {
+internal fun stateWordRes(state: String, pinned: Boolean, pendingFork: Boolean = false): Int {
     if (!pinned) return R.string.state_history
+    if (pendingFork) return R.string.state_copy_not_started
     return when (state.lowercase()) {
         ConvStates.WORKING -> R.string.state_working
         ConvStates.BLOCKED, "needs-input" -> R.string.state_waiting
@@ -146,3 +154,27 @@ internal fun stateWordColor(state: String, pinned: Boolean): Color = if (!pinned
 
 internal fun hhmm(ms: Long): String =
     DateTimeFormatter.ofPattern("HH:mm").format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
+
+/**
+ * A short note one screen leaves for the next. The next screen shows it in its own snackbar, which wraps long sentences
+ * and stays clear of the buttons; Android's own toast cuts them after two lines and lies on top.
+ */
+internal object ScreenNote {
+    private val waiting = MutableStateFlow<Int?>(null)
+
+    fun leave(@StringRes message: Int) { waiting.value = message }
+
+    /** Hands each note to [show] once. */
+    suspend fun collect(show: suspend (Int) -> Unit) = waiting.filterNotNull().collect { message ->
+        waiting.value = null
+        show(message)
+    }
+}
+
+@Composable
+internal fun ShowScreenNotes(snackbar: SnackbarHostState) {
+    val context = LocalContext.current
+    LaunchedEffect(snackbar) {
+        ScreenNote.collect { snackbar.showSnackbar(context.getString(it), duration = SnackbarDuration.Long) }
+    }
+}

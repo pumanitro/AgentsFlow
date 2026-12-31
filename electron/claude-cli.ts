@@ -8,6 +8,7 @@ import { withKillShims } from './hookguards/shim-path';
 import { getRemoteHosts } from './remote/remote-hosts';
 import { providerEnvKeys, readPeerProviderEnv } from './peer-provider-env';
 import type { AgentRow } from '../shared/remote';
+import { forkBackgroundArgs, type ForkBackgroundOpts } from './fork-background';
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 
@@ -494,6 +495,29 @@ export async function resumeBackground(opts: {
   const combined = stripAnsi(stdout) + '\n' + stripAnsi(stderr);
   const m = combined.match(/backgrounded\s*·\s*([0-9a-f]{6,12})/i);
   console.log('[agentsflow][dispatch] resume result', { code, daemonShort: m ? m[1] : null, sample: combined.trim().slice(0, 300) });
+  return { daemonShort: m ? m[1] : null, raw: combined, code };
+}
+
+/**
+ * Branch a session into a NEW background session: `claude --bg --resume
+ * <source> --fork-session <prompt>`. The twin of resumeBackground above; the
+ * source is untouched, even while it is running. Local only.
+ */
+export async function forkBackground(opts: ForkBackgroundOpts): Promise<{ daemonShort: string | null; raw: string; code: number | null }> {
+  const args = forkBackgroundArgs(opts);
+  const providerEnv = readPeerProviderEnv([opts.peerDir ?? opts.cwd, opts.cwd]);
+  // Same log-storm rule as dispatchBackground: lengths, never the prompt or the system prompt.
+  console.log('[agentsflow][dispatch] forking claude in background', {
+    bin: CLAUDE_BIN,
+    cwd: opts.cwd,
+    args: args.slice(0, -1).map((a, i) => (args[i - 1] === '--append-system-prompt' ? `<${a.length} chars>` : a)),
+    promptChars: opts.prompt.length,
+    providerEnvKeys: providerEnvKeys(providerEnv),
+  });
+  const { code, stdout, stderr } = await runCmd(args, { cwd: opts.cwd, timeoutMs: 15000, extraEnv: providerEnv });
+  const combined = stripAnsi(stdout) + '\n' + stripAnsi(stderr);
+  const m = combined.match(/backgrounded\s*·\s*([0-9a-f]{6,12})/i);
+  console.log('[agentsflow][dispatch] fork result', { code, daemonShort: m ? m[1] : null, sample: combined.trim().slice(0, 300) });
   return { daemonShort: m ? m[1] : null, raw: combined, code };
 }
 

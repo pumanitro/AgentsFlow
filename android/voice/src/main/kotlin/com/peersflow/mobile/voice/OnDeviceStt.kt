@@ -34,7 +34,7 @@ class OnDeviceStt(private val ctx: Context) : SttProvider {
         } else if (SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
             SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
         } else {
-            throw SttUnavailable("no speech recognizer on this device")
+            throw noRecognizer()
         }
         val session = Session(recognizer)
         recognizer.setRecognitionListener(session)
@@ -67,7 +67,9 @@ class OnDeviceStt(private val ctx: Context) : SttProvider {
             val text = try {
                 withTimeout(10_000) { result.await() }
             } catch (_: TimeoutCancellationException) {
-                throw SttUnavailable("on-device recognizer timeout")
+                throw SttUnavailable("on-device recognizer timeout").apply {
+                    userMessage = "The phone's speech recognition did not answer. Tap the mic to try again."
+                }
             } finally {
                 withContext(Dispatchers.Main) { recognizer.destroy() }
             }
@@ -94,22 +96,7 @@ class OnDeviceStt(private val ctx: Context) : SttProvider {
         }
 
         override fun onError(error: Int) {
-            result.completeExceptionally(SttUnavailable("on-device recognizer error ${errorName(error)}"))
-        }
-
-        private fun errorName(e: Int) = when (e) {
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_TIMEOUT"
-            SpeechRecognizer.ERROR_NETWORK -> "NETWORK"
-            SpeechRecognizer.ERROR_AUDIO -> "AUDIO"
-            SpeechRecognizer.ERROR_SERVER -> "SERVER"
-            SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT"
-            SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH"
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "RECOGNIZER_BUSY"
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "INSUFFICIENT_PERMISSIONS"
-            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "LANGUAGE_NOT_SUPPORTED"
-            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "LANGUAGE_UNAVAILABLE"
-            else -> e.toString()
+            result.completeExceptionally(onDeviceFailure(error))
         }
 
         override fun onReadyForSpeech(params: Bundle?) {}

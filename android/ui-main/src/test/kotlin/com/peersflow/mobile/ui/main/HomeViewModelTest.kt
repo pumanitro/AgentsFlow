@@ -2,14 +2,21 @@ package com.peersflow.mobile.ui.main
 
 import app.cash.turbine.test
 import com.peersflow.mobile.wire.ConnectionState
+import com.peersflow.mobile.wire.DeliveryStage
 import com.peersflow.mobile.wire.FlushReport
+import com.peersflow.mobile.wire.ForkResult
+import com.peersflow.mobile.wire.OutboxItem
+import com.peersflow.mobile.wire.OutboxKind
+import com.peersflow.mobile.wire.SendOps
 import com.peersflow.mobile.wire.fakes.FakeServerStatus
 import com.peersflow.mobile.wire.fakes.InMemoryConversationRepository
 import com.peersflow.mobile.wire.fakes.InMemoryOutbox
 import com.peersflow.mobile.wire.fakes.InMemoryOutcomesRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -85,7 +92,7 @@ class HomeViewModelTest {
         assertEquals(listOf("stray"), s.sections.last().rows.map { it.summary.id })
     }
 
-    @Test fun macOffGreysTheListAndChatQueuesWithTheQueueToast() = runTest(dispatcher) {
+    @Test fun macOffGreysTheListAndTheChatShowsTheQueuedMessage() = runTest(dispatcher) {
         val status = FakeServerStatus(ConnectionState.MAC_OFF)
         status.lastSeenAt.value = 1_000L
         val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("a")))
@@ -102,7 +109,10 @@ class HomeViewModelTest {
         chat.setComposer("hello")
         chat.send()
         advanceUntilIdle()
-        assertEquals(PendingMsg.Status.QUEUED, chat.state.value.pending.last().status)
+        base.deliveryList.value = listOf(delivery(base.clientIds.single(), DeliveryStage.QUEUED, conversationId = "a"))
+        advanceUntilIdle()
+        assertEquals(DeliveryStage.QUEUED, chat.state.value.deliveries.single().stage)
+        assertNull(chat.state.value.toast)
         assertEquals("", chat.state.value.composer)
     }
 
@@ -133,5 +143,73 @@ class HomeViewModelTest {
         advanceUntilIdle()
         assertEquals(HomeViewModel.REFRESH_FAILED, vm.state.value.error)
         assertFalse(vm.state.value.refreshing)
+    }
+
+    @Test fun forkShowsProgressThenOpensTheCopy() = runTest(dispatcher) {
+        val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("a")))
+        base.forkResult = ForkResult.Forked("copy1", "V2", false)
+        val repo = ScriptedRepo(base).apply { hold = CompletableDeferred() }
+        val vm = HomeViewModel(repo, FakeServerStatus(), InMemoryOutbox(), InMemoryOutcomesRepository()).also { advanceUntilIdle() }
+        vm.fork("a")
+        vm.fork("a")
+        runCurrent()
+        assertTrue(vm.state.value.forking)
+        repo.hold!!.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.forking)
+        assertEquals("copy1", vm.state.value.openChat)
+        assertEquals(listOf(Triple("fork", "a", "")), base.commands)
+        vm.consumeOpenChat()
+        advanceUntilIdle()
+        assertNull(vm.state.value.openChat)
+    }
+
+    @Test fun forkFailureShowsTheMacsSentence() = runTest(dispatcher) {
+        val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("a")))
+        base.forkResult = ForkResult.Failed("Only chats on this Mac can be forked")
+        val vm = vm(base)
+        vm.fork("a")
+        advanceUntilIdle()
+        assertEquals("Only chats on this Mac can be forked", vm.state.value.forkError)
+        assertFalse(vm.state.value.forking)
+        vm.dismissForkError()
+        advanceUntilIdle()
+        assertNull(vm.state.value.forkError)
+    }
+
+    /** A new chat that has no row of its own yet would vanish when its screen is left. */
+    @Test fun homeKeepsNewChatsThatHaveNoRowYet() = runTest(dispatcher) {
+        val base = InMemoryConversationRepository(listOf(peer("p1")), listOf(conv("a")))
+        val outbox = InMemoryOutbox()
+        outbox.enqueue(OutboxItem("queued", OutboxKind.SPAWN, null, "p1", "later", "phone", createdAt = 1))
+        base.deliveryList.value = listOf(
+            delivery("failed", DeliveryStage.FAILED, SendOps.SPAWN, null, "p1", error = "no"),
+            delivery("orphan", DeliveryStage.FAILED, SendOps.SPAWN, "gone", "p1", error = "no"),
+            delivery("queued", DeliveryStage.QUEUED, SendOps.SPAWN, null, "p1"),      // the outbox card has it
+            delivery("open", DeliveryStage.RECEIVED, SendOps.SPAWN, "a", "p1"),       // its chat shows it
+            delivery("reply", DeliveryStage.FAILED, conversationId = "a"),
+        )
+        val vm = HomeViewModel(base, FakeServerStatus(), outbox, InMemoryOutcomesRepository()).also { advanceUntilIdle() }
+        assertEquals(listOf("failed", "orphan"), vm.state.value.sends.map { it.clientId })
+        vm.retryDelivery("failed")
+        vm.deleteDelivery("orphan")
+        advanceUntilIdle()
+        assertEquals(listOf("retry" to "failed", "dismiss" to "orphan"), base.commands.map { it.first to it.second })
+    }
+
+    /** The queued sentence of New chat: shown by the screen underneath, once, not by a system toast. */
+    @Test fun aNoteLeftForTheNextScreenIsShownOnce() = runTest(dispatcher) {
+        ScreenNote.leave(R.string.delivery_queued)
+        val shown = mutableListOf<Int>()
+        val first = launch { ScreenNote.collect { shown += it } }
+        advanceUntilIdle()
+        first.cancel()
+        val second = launch { ScreenNote.collect { shown += it } }
+        advanceUntilIdle()
+        assertEquals(listOf(R.string.delivery_queued), shown)
+        ScreenNote.leave(R.string.delivery_queued)
+        advanceUntilIdle()
+        assertEquals(2, shown.size)
+        second.cancel()
     }
 }

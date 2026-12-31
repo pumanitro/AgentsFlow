@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Mic
@@ -37,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -46,7 +49,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -62,11 +67,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.DeliveryStage
+import com.peersflow.mobile.wire.SendOps
 import java.util.Locale
 
 @Composable
-fun HomeScreen(vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> Unit, onOutcomes: () -> Unit, onSettings: () -> Unit, onNewChat: () -> Unit = {}) {
+fun HomeScreen(
+    vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> Unit, onOutcomes: () -> Unit, onSettings: () -> Unit,
+    onNewChat: () -> Unit = {}, setupHint: Boolean = false, updateVersion: String? = null, onUpdate: () -> Unit = {},
+) {
     val state by vm.state.collectAsStateWithLifecycle()
+    LaunchedEffect(state.openChat) {
+        state.openChat?.let { vm.consumeOpenChat(); onOpenChat(it) }
+    }
     HomeContent(
         state = state,
         onOpenChat = onOpenChat,
@@ -81,6 +94,13 @@ fun HomeScreen(vm: HomeViewModel, onOpenChat: (String) -> Unit, onHiLisa: () -> 
         onRetargetOutbox = vm::retargetOutbox,
         onBannerShown = vm::dismissBanner,
         onErrorShown = vm::dismissError,
+        setupHint = setupHint,
+        updateVersion = updateVersion,
+        onUpdate = onUpdate,
+        onFork = vm::fork,
+        onForkErrorShown = vm::dismissForkError,
+        onRetryDelivery = vm::retryDelivery,
+        onDeleteDelivery = vm::deleteDelivery,
     )
 }
 
@@ -101,8 +121,20 @@ internal fun HomeContent(
     onBannerShown: () -> Unit = {},
     onErrorShown: () -> Unit = {},
     onNewChat: () -> Unit = {},
+    setupHint: Boolean = false,
+    updateVersion: String? = null,
+    onUpdate: () -> Unit = {},
+    onFork: (String) -> Unit = {},
+    onForkErrorShown: () -> Unit = {},
+    onRetryDelivery: (String) -> Unit = {},
+    onDeleteDelivery: (String) -> Unit = {},
 ) {
+    var menuFor by remember { mutableStateOf<ConversationSummary?>(null) }
+    menuFor?.let { c ->
+        ConvMenuSheet(c, onOpen = { menuFor = null; onOpenChat(c.id) }, onFork = { menuFor = null; onFork(c.id) }, onDismiss = { menuFor = null })
+    }
     val snackbar = remember { SnackbarHostState() }
+    ShowScreenNotes(snackbar)
     LaunchedEffect(state.banner) {
         state.banner?.let {
             snackbar.showSnackbar(it)
@@ -113,6 +145,12 @@ internal fun HomeContent(
         state.error?.let {
             snackbar.showSnackbar(it)
             onErrorShown()
+        }
+    }
+    LaunchedEffect(state.forkError) {
+        state.forkError?.let {
+            snackbar.showSnackbar(it, duration = SnackbarDuration.Long)
+            onForkErrorShown()
         }
     }
 
@@ -172,10 +210,35 @@ internal fun HomeContent(
                     modifier = Modifier.fillMaxWidth().background(UiColors.surfaceVariant).padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
+            if (updateVersion != null) HintLine(stringResource(R.string.home_update_hint, updateVersion), "home_update_hint", onUpdate)
+            // Until "Hi Lisa" can hear the user on a locked phone: leads to the checklist in Settings.
+            if (setupHint) HintLine(stringResource(R.string.home_setup_hint), "home_setup_hint", onSettings)
+            if (state.forking) BusyStrip(R.string.fork_working)
             PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = onRefresh, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                HomeList(state, onOpenChat, onCancelOutbox, onRetargetOutbox)
+                HomeList(state, RowActions(onOpenChat) { menuFor = it }, onCancelOutbox, onRetargetOutbox, onRetryDelivery, onDeleteDelivery)
             }
         }
+    }
+}
+
+/** What a row of the list does: tap opens the chat, a long press offers more. */
+private class RowActions(val open: (String) -> Unit, val menu: (ConversationSummary) -> Unit)
+
+/** One line above the list that leads somewhere when tapped. */
+@Composable
+private fun HintLine(text: String, tag: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(UiColors.surfaceVariant)
+            .clickable(onClick = onClick)
+            .testTag(tag)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, color = UiColors.onBg, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = UiColors.primary)
     }
 }
 
@@ -220,9 +283,11 @@ private fun FilterRow(selected: HomeFilter, counts: Map<HomeFilter, Int>, onFilt
 @Composable
 private fun HomeList(
     state: HomeUiState,
-    onOpenChat: (String) -> Unit,
+    actions: RowActions,
     onCancelOutbox: (String) -> Unit,
     onRetargetOutbox: (String, String) -> Unit,
+    onRetryDelivery: (String) -> Unit,
+    onDeleteDelivery: (String) -> Unit,
 ) {
     val dim = Modifier.alpha(if (state.greyed) 0.55f else 1f)
     val historyOpen = androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }   // History hidden by default
@@ -231,6 +296,15 @@ private fun HomeList(
             item(key = "outbox") {
                 OutboxCard(state.outbox, state.peers, state.allSummaries, onCancelOutbox, onRetargetOutbox)
             }
+        }
+        items(state.sends, key = { "send_${it.clientId}" }) { d ->
+            val agent = state.peers.firstOrNull { it.id == d.peerId }?.name.orEmpty()
+            Column(Modifier.padding(vertical = 8.dp)) {
+                Text(stringResource(R.string.chat_new_with, agent.ifBlank { stringResource(R.string.delivery_agent_unknown) }), color = UiColors.muted,
+                    fontSize = 13.sp, modifier = Modifier.align(Alignment.End).padding(horizontal = 16.dp))
+                DeliveryBubble(d, agent, onRetry = { onRetryDelivery(d.clientId) }, onDelete = { onDeleteDelivery(d.clientId) })
+            }
+            HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
         }
         if (state.loaded && state.sections.isEmpty()) {
             item(key = "empty") {
@@ -246,7 +320,7 @@ private fun HomeList(
         }
         val pin = state.pinned
         if (state.filter == HomeFilter.ALL && pin != null) {
-            pinnedListItems(pin, dim, onOpenChat, historyOpen)
+            pinnedListItems(pin, dim, actions, historyOpen)
             item(key = "fab_space") { Spacer(Modifier.height(96.dp)) }
             return@LazyColumn
         }
@@ -263,8 +337,8 @@ private fun HomeList(
             }
             items(section.rows, key = { "r_${it.summary.id}" }) { row ->
                 Column(dim) {
-                    ConversationRow(row.summary, child = false, onClick = { onOpenChat(row.summary.id) })
-                    row.children.forEach { c -> ConversationRow(c, child = true, onClick = { onOpenChat(c.id) }) }
+                    ConversationRow(row.summary, child = false, actions)
+                    row.children.forEach { c -> ConversationRow(c, child = true, actions) }
                     HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
                 }
             }
@@ -273,15 +347,27 @@ private fun HomeList(
     }
 }
 
+/** Tap opens the chat, a long press opens its menu. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun ConversationRow(c: ConversationSummary, child: Boolean, onClick: () -> Unit) {
+private fun Modifier.chatRow(c: ConversationSummary, actions: RowActions): Modifier = testTag("conv_row_${c.id}").combinedClickable(
+    onLongClickLabel = stringResource(R.string.conv_menu_more),
+    onLongClick = { actions.menu(c) },
+    onClick = { actions.open(c.id) },
+)
+
+/** A copy carries its original's title: the row says that it waits for a first message. */
+@Composable
+private fun CopyNotStarted() = Text(stringResource(R.string.state_copy_not_started), color = UiColors.muted, fontSize = 13.sp, maxLines = 1)
+
+@Composable
+private fun ConversationRow(c: ConversationSummary, child: Boolean, actions: RowActions) {
     val dot = dotStyle(c.state, c.pinned)
     val railColor = UiColors.outline
     Row(
         Modifier
             .fillMaxWidth()
-            .testTag("conv_row_${c.id}")
-            .clickable(onClick = onClick)
+            .chatRow(c, actions)
             .heightIn(min = 56.dp)
             .padding(start = if (child) 40.dp else 16.dp, end = 16.dp)
             .then(
@@ -318,7 +404,7 @@ internal fun ConversationRow(c: ConversationSummary, child: Boolean, onClick: ()
                     }
                 }
             }
-            if (c.detail.isNotBlank()) {
+            if (c.pendingFork) CopyNotStarted() else if (c.detail.isNotBlank()) {
                 Text(c.detail, color = UiColors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -348,11 +434,20 @@ private fun HomeEmptyPreview() = UiMainTheme {
     }
 }
 
+@Preview(name = "update ready, a copy in the making, a start that failed", widthDp = 360, heightDp = 760)
+@Composable
+private fun HomeUpdateAndSendsPreview() = UiMainTheme {
+    HomeContent(
+        PreviewData.homeState.copy(forking = true, outbox = emptyList(),
+            sends = listOf(sampleDelivery(DeliveryStage.FAILED, SendOps.SPAWN, error = "Directory does not exist: /Users/me/projects/old-website"))),
+        {}, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, updateVersion = "2.3.0",
+    )
+}
 
 // ---- the desktop "PINNED CONVERSATIONS" list, mirrored (order, separators, to-dos, sub-chats) + History ----
 
 private fun androidx.compose.foundation.lazy.LazyListScope.pinnedListItems(
-    pin: com.peersflow.mobile.wire.PinnedListResponse, dim: Modifier, onOpenChat: (String) -> Unit,
+    pin: com.peersflow.mobile.wire.PinnedListResponse, dim: Modifier, actions: RowActions,
     historyOpen: androidx.compose.runtime.MutableState<Boolean>,
 ) {
     pin.items.forEachIndexed { i, it ->
@@ -367,9 +462,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.pinnedListItems(
             else -> it.summary?.let { s ->
                 item(key = "pc_${s.id}") {
                     Column(dim) {
-                        PinnedConvRow(s, todoCount = it.todos.size, child = false) { onOpenChat(s.id) }
+                        PinnedConvRow(s, todoCount = it.todos.size, child = false, actions)
                         it.todos.forEach { t -> TodoLine(t.text, t.done, nested = true, peer = null) }
-                        it.children.forEach { c -> PinnedConvRow(c, todoCount = 0, child = true) { onOpenChat(c.id) } }
+                        it.children.forEach { c -> PinnedConvRow(c, todoCount = 0, child = true, actions) }
                         HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
                     }
                 }
@@ -384,7 +479,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.pinnedListItems(
         }
         if (historyOpen.value) items(pin.history, key = { "phi_${it.id}" }) { s ->
             Column(dim) {
-                PinnedConvRow(s, todoCount = 0, child = false) { onOpenChat(s.id) }
+                PinnedConvRow(s, todoCount = 0, child = false, actions)
                 HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
             }
         }
@@ -410,10 +505,10 @@ private fun DividerPillRow(title: String, mod: Modifier) {
 
 /** A conversation row in the desktop's shape: dot · provider glyph · bold peer, title below, +N to-dos. */
 @Composable
-private fun PinnedConvRow(c: ConversationSummary, todoCount: Int, child: Boolean, onClick: () -> Unit) {
+private fun PinnedConvRow(c: ConversationSummary, todoCount: Int, child: Boolean, actions: RowActions) {
     val dot = dotStyle(c.state, c.pinned || child)
     Row(
-        Modifier.fillMaxWidth().testTag("conv_row_${c.id}").clickable(onClick = onClick).heightIn(min = 56.dp)
+        Modifier.fillMaxWidth().chatRow(c, actions).heightIn(min = 56.dp)
             .padding(start = if (child) 40.dp else 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -429,6 +524,7 @@ private fun PinnedConvRow(c: ConversationSummary, todoCount: Int, child: Boolean
                 if (c.chatKind == "routine") { Spacer(Modifier.width(6.dp)); Pill(stringResource(R.string.pill_routine), UiColors.secondary, icon = Icons.Outlined.Repeat) }
             }
             Text(c.title.ifBlank { c.id }, color = UiColors.onBg, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (c.pendingFork) CopyNotStarted()
         }
         if (todoCount > 0) { Spacer(Modifier.width(8.dp)); Text("+ $todoCount", color = UiColors.muted, fontSize = 13.sp) }
     }

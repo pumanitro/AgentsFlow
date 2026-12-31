@@ -6,7 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { Conversation, TrackedDirectory } from '../../shared/types';
 import type { ConversationSummary, FeedItem, MessagesPage } from '../../shared/mobile';
-import type { ApiContext, DeviceRecord, GatewayDeps, GatewayServer, RouteCtx, RouteHandler, RouteScope, SendResult } from './types';
+import type { ApiContext, DeviceRecord, GatewayDeps, GatewayServer, RouteCtx, RouteHandler, RouteScope, SendProgressInput, SendResult } from './types';
 import { registerRoutes } from './api';
 import { HttpError } from './server';
 
@@ -89,6 +89,7 @@ function setup(over: Partial<GatewayDeps> = {}, ctxOver: Partial<ApiContext> = {
   const sends: Parameters<GatewayDeps['sendToSession']>[0][] = [];
   const spawns: Parameters<GatewayDeps['spawn']>[0][] = [];
   const noted: [string, string, string][] = [];
+  const progress: { deviceId: string | undefined; p: SendProgressInput }[] = [];
   let sendResult: SendResult = { ok: true, via: 'headless' };
   const idemMap = new Map<string, unknown>();
   const deps: GatewayDeps = {
@@ -134,11 +135,12 @@ function setup(over: Partial<GatewayDeps> = {}, ctxOver: Partial<ApiContext> = {
     cliVersion: () => 'v', health: () => ({ ok: true } as never),
     pairUrl: () => 'http://10.0.2.2:1', fingerprint: () => '', sttKey: () => stt,
     noteSent: (c, t, s) => { noted.push([c, t, s]); },
+    progress: (deviceId, p) => { progress.push({ deviceId, p }); },
     ...ctxOver,
   };
   registerRoutes(ctx);
   return {
-    ...fs_, deps, ctx, sends, spawns, noted, idemMap,
+    ...fs_, deps, ctx, sends, spawns, noted, progress, idemMap,
     setSend: (r: SendResult) => { sendResult = r; },
     setStt: (k: string | null) => { stt = k; },
   };
@@ -510,4 +512,150 @@ test('spawn: model "" reaches spawn as undefined, "opus" unchanged', async () =>
   await t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'chat', clientId: 'm2', model: 'opus' } });
   assert.equal(t.spawns[0].model, undefined);
   assert.equal(t.spawns[1].model, 'opus');
+});
+
+// ---- send progress over the live channel (contract C2 "send.progress") ----
+
+type T = ReturnType<typeof setup>;
+const stages = (t: T): string[] => t.progress.map((x) => x.p.stage);
+const reply = (t: T, id: string, clientId: string, text = 'hello') => t.call('POST /conversations/:id/reply', { params: { id }, body: { text, clientId } });
+
+test('progress: a reply is received before the slow send, then delivered', async () => {
+  let atSend: string[] = [];
+  const t: T = setup({ sendToSession: async () => { atSend = stages(t); return { ok: true, via: 'headless' }; } });
+  await reply(t, 'c1', 'p1');
+  assert.deepEqual(atSend, ['received']);
+  assert.deepEqual(t.progress, [
+    { deviceId: 'dev1', p: { clientId: 'p1', op: 'reply', stage: 'received', conversationId: 'c1' } },
+    { deviceId: 'dev1', p: { clientId: 'p1', op: 'reply', stage: 'delivered', conversationId: 'c1' } },
+  ]);
+});
+
+test('progress: an answer reports under its own op', async () => {
+  const t = setup();
+  await t.call('POST /conversations/:id/answer', { params: { id: 'c2' }, body: { text: 'A', clientId: 'p2' } });
+  assert.deepEqual(t.progress.map((x) => [x.p.op, x.p.stage]), [['answer', 'received'], ['answer', 'delivered']]);
+});
+
+test('progress: a reply that fails ends in failed with the message, for an answer and for a thrown error', async () => {
+  const t = setup();
+  t.setSend({ ok: false, error: 'pty gone' });
+  await reply(t, 'c1', 'p3');
+  assert.deepEqual(stages(t), ['received', 'failed']);
+  assert.equal(t.progress[1].p.error, 'pty gone');
+
+  const t2 = setup();
+  await rejects(reply(t2, 'c4', 'p4'), 409);
+  assert.deepEqual(stages(t2), ['received', 'failed']);
+  assert.equal(t2.progress[1].p.error, 'the chat is not running');
+
+  // The phone gets "internal error" over HTTP for these; the live channel must not say more.
+  const t3 = setup({ sendToSession: async () => { throw new Error('secret /Users/x'); } });
+  await assert.rejects(reply(t3, 'c1', 'p5'), /secret/);
+  assert.equal(t3.progress[1].p.error, 'internal error');
+});
+
+test('progress: a duplicate and an invalid request emit nothing', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const t = setup({ sendToSession: async () => { await gate; return { ok: true, via: 'headless' }; } });
+  const a = reply(t, 'c1', 'p6');
+  const twin = reply(t, 'c1', 'p6');
+  release();
+  await Promise.all([a, twin]);
+  assert.deepEqual(stages(t), ['received', 'delivered']);
+  assert.equal((await reply(t, 'c1', 'p6')).duplicate, true);
+  await rejects(reply(t, 'c1', 'p7', ''), 400);
+  assert.deepEqual(stages(t), ['received', 'delivered']);
+});
+
+test('progress: a new chat is received, starting with its id while the spawn still runs, then delivered', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const t = setup({ spawn: async (r) => { r.onCreated?.('new1'); await gate; return { conversationId: 'new1', sessionId: 's', daemonShort: 'd' }; } });
+  const body = { peerId: 'a', prompt: 'go', kind: 'chat', clientId: 'q1' };
+  const p = t.call('POST /conversations', { body });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(stages(t), ['received', 'starting']);
+  release();
+  assert.deepEqual(await p, { conversationId: 'new1' });
+  const done = [
+    { deviceId: 'dev1', p: { clientId: 'q1', op: 'spawn', stage: 'received' } },
+    { deviceId: 'dev1', p: { clientId: 'q1', op: 'spawn', stage: 'starting', conversationId: 'new1' } },
+    { deviceId: 'dev1', p: { clientId: 'q1', op: 'spawn', stage: 'delivered', conversationId: 'new1' } },
+  ];
+  assert.deepEqual(t.progress, done);
+  assert.equal((await t.call('POST /conversations', { body })).duplicate, true);
+  assert.deepEqual(t.progress, done);
+});
+
+test('progress: a new chat that cannot start ends in failed with the reason', async () => {
+  const t = setup({ spawn: async (r) => { r.onCreated?.('new2'); throw new Error('no pty'); } });
+  await rejects(t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'chat', clientId: 'q2' } }), 503);
+  assert.deepEqual(stages(t), ['received', 'starting', 'failed']);
+  assert.equal(t.progress[2].p.error, 'no pty');
+
+  const t2 = setup();
+  await rejects(t2.call('POST /conversations', { body: { peerId: 'zz', prompt: 'x', kind: 'chat', clientId: 'q3' } }), 404);
+  assert.deepEqual(stages(t2), ['received', 'failed']);
+  assert.equal(t2.progress[1].p.error, 'no such peer');
+});
+
+// ---- messages sent while a copy is starting (reproduced by WP-12: answered 409) ----
+
+/** A never-started copy `f1`; like the real store, an update REPLACES the row object. `outcomes`: how each start ends. */
+function setupCopy(outcomes: ('ok' | 'fail')[]) {
+  let row = conv('f1', { sessionId: 's-copy', daemonShort: '', state: 'idle', status: 'idle', forkFromSessionId: 's-c1' });
+  const starts: string[] = [];
+  const base = setup();
+  const t = setup({
+    store: { ...base.deps.store, getConversation: (id) => (id === 'f1' ? row : conv(id)) },
+    findTranscript: (_cwd, sid) => (sid === 's-copy' ? null : '/x/t.jsonl'),
+    startFork: async (_c, prompt) => {
+      const outcome = outcomes[starts.length];
+      starts.push(prompt);
+      await new Promise((r) => setTimeout(r, 5));
+      if (outcome !== 'ok') throw new Error('start failed');
+      row = { ...row, sessionId: 's-started', daemonShort: 'd-started', state: 'starting', status: '' };
+      return { sessionId: 's-started', daemonShort: 'd-started' };
+    },
+  });
+  return { t, starts };
+}
+
+test('copy: a second message during a start that works is sent normally, once', async () => {
+  const { t, starts } = setupCopy(['ok']);
+  const [a, b] = await Promise.all([reply(t, 'f1', 'f-a', 'one'), reply(t, 'f1', 'f-b', 'two')]);
+  assert.deepEqual(a, { ok: true, via: 'fork-start' });
+  assert.deepEqual(b, { ok: true, via: 'headless' });
+  assert.deepEqual(starts, ['one']);
+  assert.deepEqual(t.sends.map((s) => [s.text, s.sessionId, s.attachId]), [['two', 's-started', 'd-started']]);
+  const of = (id: string) => t.progress.filter((x) => x.p.clientId === id).map((x) => x.p.stage);
+  assert.deepEqual(of('f-a'), ['received', 'starting', 'delivered']);
+  assert.deepEqual(of('f-b'), ['received', 'delivered']);
+});
+
+test('copy: a second message during a start that fails makes its own attempt', async () => {
+  const { t, starts } = setupCopy(['fail', 'ok']);
+  const [a, b] = await Promise.all([reply(t, 'f1', 'f-a', 'one'), reply(t, 'f1', 'f-b', 'two')]);
+  assert.deepEqual(a, { ok: false, error: 'start failed' });
+  assert.deepEqual(b, { ok: true, via: 'fork-start' });
+  assert.deepEqual(starts, ['one', 'two']);
+  assert.equal(t.sends.length, 0);
+});
+
+test('copy: a third message survives a failed start followed by one that works', async () => {
+  const { t, starts } = setupCopy(['fail', 'ok']);
+  const rs = await Promise.all([reply(t, 'f1', 'f-a', 'one'), reply(t, 'f1', 'f-b', 'two'), reply(t, 'f1', 'f-c', 'three')]);
+  assert.deepEqual(rs.map((r) => r.ok), [false, true, true]);
+  assert.deepEqual(starts, ['one', 'two']);
+  assert.deepEqual(t.sends.map((s) => s.text), ['three']);
+});
+
+test('copy: a chat that is not a copy never reaches startFork', async () => {
+  const t = setup({ startFork: async () => { throw new Error('must not start'); } });
+  const rs = await Promise.all([reply(t, 'c1', 'n-a', 'one'), reply(t, 'c1', 'n-b', 'two')]);
+  assert.deepEqual(rs.map((r) => r.via), ['headless', 'headless']);
+  assert.deepEqual(t.sends.map((s) => s.text), ['one', 'two']);
+  assert.ok(!stages(t).includes('starting'));
 });

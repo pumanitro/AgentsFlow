@@ -2,7 +2,11 @@ package com.peersflow.mobile.ui.main
 
 import com.peersflow.mobile.wire.ConvStates
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.Delivery
+import com.peersflow.mobile.wire.DeliveryStage
+import com.peersflow.mobile.wire.OutboxItem
 import com.peersflow.mobile.wire.PeerSummary
+import com.peersflow.mobile.wire.SendOps
 
 enum class HomeFilter { ALL, WORKING, DONE }
 
@@ -59,6 +63,19 @@ object HomeLogic {
         }
         val other = rows.filter { it.summary.peerId !in peerIds }
         return if (other.isEmpty()) out else out + PeerSection(OTHER_PEER, other)
+    }
+
+    /**
+     * New chats that no row of the list and no line of the outbox card shows: one still being started, or one whose
+     * start failed. Without them a message would disappear when its New chat screen is left.
+     */
+    fun unplaced(deliveries: List<Delivery>, summaries: List<ConversationSummary>, outbox: List<OutboxItem>): List<Delivery> {
+        val queued = outbox.map { it.id }.toSet()
+        val rows = summaries.map { it.id }.toSet()
+        return deliveries.filter { d ->
+            d.op == SendOps.SPAWN && d.clientId !in queued &&
+                (d.conversationId == null || (d.stage == DeliveryStage.FAILED && d.conversationId !in rows))
+        }
     }
 
     fun flushBanner(sent: Int): String = if (sent == 1) "Mac is back · 1 task started" else "Mac is back · $sent tasks started"

@@ -1,5 +1,6 @@
 import { test, after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -279,4 +280,76 @@ test('close() terminates live sockets', async () => {
   await s.server.close();
   await closed;
   assert.equal(s.server.connections(), 0);
+});
+
+// ---- raw answers: a handler hands the server a file to stream ----
+
+function rawGet(port: number, p: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: http.IncomingHttpHeaders; bytes: Buffer }> {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: MOBILE_API_PREFIX + p, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, bytes: Buffer.concat(chunks) }));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+test('raw answer: a 3 MB file arrives byte-identical with its headers', async () => {
+  const file = path.join(tmp, 'big.bin');
+  const bytes = crypto.randomBytes(3 * 1024 * 1024);
+  fs.writeFileSync(file, bytes);
+  dev.server.addRoute('GET', '/raw', 'none', () => ({
+    raw: true, status: 200, file,
+    headers: { 'content-type': 'application/vnd.android.package-archive', 'content-length': String(bytes.length), 'content-disposition': 'attachment; filename="x.apk"' },
+  }));
+  const r = await rawGet(devPort, '/raw');
+  assert.equal(r.status, 200);
+  assert.equal(r.headers['content-type'], 'application/vnd.android.package-archive');
+  assert.equal(r.headers['content-length'], String(bytes.length));
+  assert.equal(r.headers['content-disposition'], 'attachment; filename="x.apk"');
+  assert.equal(r.headers['cache-control'], 'no-store');
+  assert.ok(r.bytes.equals(bytes));
+});
+
+test('raw answer: a missing file or a folder is a JSON 404', async () => {
+  for (const [route, file] of [['/raw-missing', path.join(tmp, 'gone.bin')], ['/raw-dir', tmp]]) {
+    dev.server.addRoute('GET', route, 'none', () => ({ raw: true, status: 200, headers: { 'content-type': 'x/y' }, file }));
+    const r = await rawGet(devPort, route);
+    assert.equal(r.status, 404);
+    assert.match(String(r.headers['content-type']), /application\/json/);
+    assert.equal(JSON.parse(r.bytes.toString()).code, 'not_found');
+  }
+});
+
+test('raw answer: only for GET, and the scope gate still applies', async () => {
+  const file = path.join(tmp, 'small.bin');
+  fs.writeFileSync(file, 'FILE-BYTES');
+  dev.server.addRoute('POST', '/raw-post', 'none', () => ({ raw: true, status: 200, headers: {}, file }));
+  const p = await req(devPort, 'POST', '/raw-post');
+  assert.equal(p.status, 500);
+  assert.ok(!p.text.includes('FILE-BYTES'));
+  dev.server.addRoute('GET', '/raw-view', 'view', () => ({ raw: true, status: 200, headers: {}, file }));
+  assert.equal((await rawGet(devPort, '/raw-view')).status, 401);
+});
+
+test('raw answer: a phone that hangs up mid-download leaves the server working', async () => {
+  const file = path.join(tmp, 'long.bin');
+  fs.writeFileSync(file, Buffer.alloc(20 * 1024 * 1024, 1));
+  dev.server.addRoute('GET', '/raw-long', 'none', () => ({ raw: true, status: 200, headers: {}, file }));
+  await new Promise<void>((resolve) => {
+    const r = http.get({ host: '127.0.0.1', port: devPort, path: `${MOBILE_API_PREFIX}/raw-long` }, (res) => {
+      res.once('data', () => { r.destroy(); resolve(); });
+      res.on('error', () => { /* we hung up */ });
+    });
+    r.on('error', () => { /* we hung up */ });
+  });
+  assert.equal((await req(devPort, 'GET', '/ping')).status, 200);
+});
+
+test('a failing download route never logs the ticket in its path', async () => {
+  dev.server.addRoute('GET', '/app/download/:ticket', 'none', () => { throw new Error('disk trouble'); });
+  assert.equal((await req(devPort, 'GET', '/app/download/c0ffee')).status, 500);
+  assert.ok(logs.some((l) => l.data?.error === 'disk trouble'));
+  assert.ok(!JSON.stringify(logs).includes('c0ffee'));
 });

@@ -2,6 +2,7 @@ package com.peersflow.mobile.data.logic
 
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.FeedItem
+import com.peersflow.mobile.wire.MessageEntry
 
 /** Conversation-list bookkeeping. The DB applies the same rules through `ConversationDao.replaceAll`. */
 object SummaryReducer {
@@ -66,4 +67,22 @@ object Paging {
 
     /** Byte offset end only grows. */
     fun nextEnd(previous: Long?, incoming: Long): Long = maxOf(previous ?: 0L, incoming)
+}
+
+/** Messages are read by time, then by the order they were stored in; [redo] keeps the second one true to the transcript. */
+object MessageOrder {
+    /**
+     * Ids to store anew when [batch] (in transcript order) arrives and [known] are stored already: where a new entry
+     * comes before a known one of the same time, that whole time group. The rest keeps its place.
+     */
+    fun redo(known: Set<String>, batch: List<MessageEntry>): List<String> = batch.groupBy { it.at }.values
+        .filter { group -> group.dropWhile { it.id in known }.any { it.id in known } }
+        .flatMap { group -> group.map { it.id } }
+
+    /** Ids of [stored] that come before the first of [window] (a contiguous stretch, oldest first) and are not in it. */
+    fun below(stored: List<MessageEntry>, window: List<MessageEntry>): List<String> {
+        val start = window.firstOrNull { it.at.isNotEmpty() }?.at ?: return emptyList()
+        val kept = window.mapTo(HashSet()) { it.id }
+        return stored.filter { it.at <= start && it.id !in kept }.map { it.id }
+    }
 }

@@ -4,11 +4,15 @@ import com.peersflow.mobile.wire.AnswerRequest
 import com.peersflow.mobile.wire.ApiClient
 import com.peersflow.mobile.wire.ApiErrorBody
 import com.peersflow.mobile.wire.ApiResult
+import com.peersflow.mobile.wire.AppRelease
+import com.peersflow.mobile.wire.AppTicketResponse
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationDetail
 import com.peersflow.mobile.wire.ConversationSummary
 import com.peersflow.mobile.wire.FeedItem
 import com.peersflow.mobile.wire.FeedResponse
+import com.peersflow.mobile.wire.ForkRequest
+import com.peersflow.mobile.wire.ForkResponse
 import com.peersflow.mobile.wire.LiveCloseResponse
 import com.peersflow.mobile.wire.LiveSessionCreateRequest
 import com.peersflow.mobile.wire.LiveSessionCreateResponse
@@ -43,6 +47,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -58,6 +63,13 @@ class OkHttpApiClient(
     private val json: Json = WireJson,
     private val logger: NetLogger = NetLogger.NONE,
 ) : ApiClient {
+
+    // reply / answer / spawn: starting a copy or a new chat can take the Mac 45 s, so these never wait less than 60 s.
+    private val patient: OkHttpClient by lazy {
+        val b = client.newBuilder().readTimeout(maxOrOff(client.readTimeoutMillis), TimeUnit.MILLISECONDS)
+        b.callTimeout(maxOrOff(client.callTimeoutMillis), TimeUnit.MILLISECONDS).build()
+    }
+    private fun maxOrOff(ms: Int): Long = if (ms == 0) 0L else maxOf(ms.toLong(), SEND_TIMEOUT_MS)   // 0 = no limit
 
     override suspend fun pair(baseUrl: String, req: PairRequest): ApiResult<PairResponse> {
         val url = Http.apiUrl(baseUrl, listOf("pair")) ?: return badUrl()
@@ -88,10 +100,10 @@ class OkHttpApiClient(
         ) { it }
 
     override suspend fun reply(id: String, req: ReplyRequest): ApiResult<ReplyResponse> =
-        authed(POST, listOf("conversations", id, "reply"), ReplyResponse.serializer(), body = json.encodeToString(ReplyRequest.serializer(), req)) { it }
+        authed(POST, listOf("conversations", id, "reply"), ReplyResponse.serializer(), body = json.encodeToString(ReplyRequest.serializer(), req), via = patient) { it }
 
     override suspend fun answer(id: String, req: AnswerRequest): ApiResult<ReplyResponse> =
-        authed(POST, listOf("conversations", id, "answer"), ReplyResponse.serializer(), body = json.encodeToString(AnswerRequest.serializer(), req)) { it }
+        authed(POST, listOf("conversations", id, "answer"), ReplyResponse.serializer(), body = json.encodeToString(AnswerRequest.serializer(), req), via = patient) { it }
 
     override suspend fun stop(id: String): ApiResult<Unit> = postUnit(listOf("conversations", id, "stop"))
 
@@ -106,8 +118,16 @@ class OkHttpApiClient(
     override suspend fun spawn(req: SpawnConversationRequest): ApiResult<SpawnConversationResponse> =
         authed(
             POST, listOf("conversations"), SpawnConversationResponse.serializer(),
-            body = json.encodeToString(SpawnConversationRequest.serializer(), req),
+            body = json.encodeToString(SpawnConversationRequest.serializer(), req), via = patient,
         ) { it }
+
+    override suspend fun fork(id: String, req: ForkRequest): ApiResult<ForkResponse> =
+        authed(POST, listOf("conversations", id, "fork"), ForkResponse.serializer(), body = json.encodeToString(ForkRequest.serializer(), req)) { it }
+
+    override suspend fun appLatest(): ApiResult<AppRelease> = authed(GET, listOf("app", "latest"), AppRelease.serializer()) { it }
+
+    override suspend fun appTicket(): ApiResult<AppTicketResponse> =
+        authed(POST, listOf("app", "ticket"), AppTicketResponse.serializer(), body = "{}") { it }
 
     override suspend fun outcomes(afterSeq: Long): ApiResult<List<FeedItem>> =
         authed(GET, listOf("outcomes"), FeedResponse.serializer(), query = listOf("after" to afterSeq.toString())) { it.items }
@@ -186,18 +206,19 @@ class OkHttpApiClient(
         serializer: KSerializer<T>,
         query: List<Pair<String, String?>> = emptyList(),
         body: String? = null,
+        via: OkHttpClient = client,
         map: (T) -> R,
     ): ApiResult<R> {
         val s = session.session.value ?: return ApiResult.Err("unauthorized", "not paired", 0)
         val url = Http.apiUrl(s.baseUrl, path, query) ?: return badUrl()
         val request = if (method == POST) Http.post(url, body ?: "{}", s.token) else Http.get(url, s.token)
-        return exchange(request, serializer, map)
+        return exchange(request, serializer, via, map)
     }
 
-    private suspend fun <T, R> exchange(request: Request, serializer: KSerializer<T>, map: (T) -> R): ApiResult<R> {
+    private suspend fun <T, R> exchange(request: Request, serializer: KSerializer<T>, via: OkHttpClient = client, map: (T) -> R): ApiResult<R> {
         val started = System.nanoTime()
         val raw = try {
-            Http.await(client.newCall(request))
+            Http.await(via.newCall(request))
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
@@ -236,6 +257,7 @@ class OkHttpApiClient(
     private companion object {
         const val GET = "GET"
         const val POST = "POST"
+        const val SEND_TIMEOUT_MS = 60_000L
         const val PROBE_TCP_TIMEOUT_MS = 3_000
     }
 }

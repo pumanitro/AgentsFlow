@@ -5,11 +5,14 @@ import androidx.lifecycle.viewModelScope
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.ConversationSummary
+import com.peersflow.mobile.wire.Delivery
 import com.peersflow.mobile.wire.FlushReport
+import com.peersflow.mobile.wire.ForkResult
 import com.peersflow.mobile.wire.Outbox
 import com.peersflow.mobile.wire.OutboxItem
 import com.peersflow.mobile.wire.OutcomesRepository
 import com.peersflow.mobile.wire.PeerSummary
+import com.peersflow.mobile.wire.PinnedListResponse
 import com.peersflow.mobile.wire.ServerHealth
 import com.peersflow.mobile.wire.ServerStatusRepository
 import kotlinx.coroutines.Job
@@ -42,6 +45,13 @@ data class HomeUiState(
     val allSummaries: List<ConversationSummary> = emptyList(),
     /** The desktop pinned list + History (null until the Mac answered once). Shown for the All filter. */
     val pinned: com.peersflow.mobile.wire.PinnedListResponse? = null,
+    /** New chats on their way that have no row in the list yet, oldest first. */
+    val sends: List<Delivery> = emptyList(),
+    /** The Mac is copying a chat. */
+    val forking: Boolean = false,
+    /** The finished copy, to open now; cleared by `consumeOpenChat()`. */
+    val openChat: String? = null,
+    val forkError: String? = null,
 ) {
     /** The list is drawn dimmed with "Showing the last known state" whenever the Mac is not reachable. */
     val greyed: Boolean get() = connection != ConnectionState.ONLINE
@@ -57,12 +67,16 @@ class HomeViewModel(
     private val bannerMillis: Long = 6_000,
 ) : ViewModel() {
 
-    private data class Local(val filter: HomeFilter = HomeFilter.ALL, val banner: String? = null, val refreshing: Boolean = false, val error: String? = null)
+    private data class Local(val filter: HomeFilter = HomeFilter.ALL, val banner: String? = null, val refreshing: Boolean = false, val error: String? = null,
+        val forking: Boolean = false, val openChat: String? = null, val forkError: String? = null)
+    private data class RepoData(val peers: List<PeerSummary>, val summaries: List<ConversationSummary>, val pinned: PinnedListResponse?, val deliveries: List<Delivery>)
 
     private val local = MutableStateFlow(Local())
     private var bannerJob: Job? = null
 
-    private val repoData = combine(repo.peers(), repo.summaries(), repo.pinnedList().onStart { emit(null) }) { p, s, pin -> Triple(p, s, pin) }
+    private val repoData = combine(
+        repo.peers(), repo.summaries(), repo.pinnedList().onStart { emit(null) }, repo.deliveries().onStart { emit(emptyList()) }, ::RepoData,
+    )
     private val statusData = combine(status.state, status.health, status.lastSeenAt) { c, h, l -> Triple(c, h, l) }
 
     val state: StateFlow<HomeUiState> = combine(
@@ -71,7 +85,7 @@ class HomeViewModel(
         outbox.items.onStart { emit(emptyList()) },
         outcomes.unseenCount().onStart { emit(0) },
         local,
-    ) { (peers, summaries, pin), (conn, health, seen), items, unseen, loc ->
+    ) { (peers, summaries, pin, deliveries), (conn, health, seen), items, unseen, loc ->
         HomeUiState(
             connection = conn,
             health = health,
@@ -88,6 +102,10 @@ class HomeViewModel(
             loaded = true,
             allSummaries = summaries,
             pinned = pin,
+            sends = HomeLogic.unplaced(deliveries, summaries, items),
+            forking = loc.forking,
+            openChat = loc.openChat,
+            forkError = loc.forkError,
         )
     }.stateIn(
         viewModelScope,
@@ -131,6 +149,28 @@ class HomeViewModel(
 
     fun retargetOutbox(id: String, peerId: String) {
         viewModelScope.launch { outbox.retarget(id, peerId) }
+    }
+
+    /** Copies a chat on the Mac and opens the copy. */
+    fun fork(id: String) {
+        if (local.value.forking) return
+        local.update { it.copy(forking = true, forkError = null) }
+        viewModelScope.launch {
+            val r = safeFork(repo, id)
+            local.update { it.copy(forking = false, openChat = (r as? ForkResult.Forked)?.conversationId, forkError = (r as? ForkResult.Failed)?.message) }
+        }
+    }
+
+    fun consumeOpenChat() = local.update { it.copy(openChat = null) }
+
+    fun dismissForkError() = local.update { it.copy(forkError = null) }
+
+    fun retryDelivery(clientId: String) {
+        viewModelScope.launch { repo.retryDelivery(clientId) }
+    }
+
+    fun deleteDelivery(clientId: String) {
+        viewModelScope.launch { repo.dismissDelivery(clientId) }
     }
 
     fun dismissBanner() = local.update { it.copy(banner = null) }

@@ -11,7 +11,10 @@ import kotlin.math.roundToLong
 object ConvStates { const val STARTING = "starting"; const val WORKING = "working"; const val BLOCKED = "blocked"; const val DONE = "done"; const val FAILED = "failed"; const val IDLE = "idle" }
 object Scopes { const val VIEW = "view"; const val TALK = "talk"; const val ADMIN = "admin" }
 object Sources { const val DESKTOP = "desktop"; const val PHONE = "phone"; const val VOICE = "voice" }
-object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assistant.text"; const val TOOL_USE = "tool_use"; const val TOOL_RESULT = "tool_result"; const val THINKING = "thinking"; const val SUBAGENT = "subagent"; const val NOTICE = "notice" }
+object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assistant.text"; const val TOOL_USE = "tool_use"; const val TOOL_RESULT = "tool_result"; const val THINKING = "thinking"; const val SUBAGENT = "subagent"; const val NOTICE = "notice"; const val MACHINE = "machine" }
+object MachineTypes { const val TEAMMATE = "teammate"; const val IDLE = "idle"; const val PEER = "peer"; const val TASK = "task"; const val COMMAND = "command"; const val COMPACT = "compact"; const val INTERRUPT = "interrupt" }
+object SendOps { const val SPAWN = "spawn"; const val REPLY = "reply"; const val ANSWER = "answer" }
+object SendStages { const val RECEIVED = "received"; const val STARTING = "starting"; const val DELIVERED = "delivered"; const val FAILED = "failed" }
 
 @Serializable data class PeerSummary(val id: String, val name: String, val path: String, val remote: Boolean = false)
 @Serializable data class ConversationSummary(
@@ -19,7 +22,9 @@ object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assis
   val state: String, val rawState: String = "", val pinned: Boolean = true,
   val provider: String = "claude", val chatKind: String = "chat", val createdAt: String, val unpinnedAt: String? = null,
   val updatedAt: String, val delegatedBy: String? = null, val hasSession: Boolean = false, val host: String? = null,
-  val model: String? = null)      // alias the chat was started with; null = the Mac's default model
+  val model: String? = null,      // alias the chat was started with; null = the Mac's default model
+  val forkOf: String? = null,     // id of the chat this one was copied from, when it is still in the list
+  val pendingFork: Boolean = false)   // a copy not yet started on the Mac: it shows the original's messages, its first reply starts it
 @Serializable data class QuestionOption(val label: String, val description: String? = null)
 @Serializable data class JobQuestion(val id: String, val question: String, val options: List<QuestionOption> = emptyList())
 @Serializable data class InFlight(val tasks: Int = 0, val queued: Int = 0, val kinds: List<String> = emptyList())
@@ -28,8 +33,11 @@ object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assis
   val needs: String? = null, val suggestedReply: String? = null, val questions: List<JobQuestion> = emptyList(),
   val inFlight: InFlight = InFlight(), val updatedAt: String? = null, val timeline: List<TimelineRow> = emptyList())
 @Serializable data class ConversationDetail(val summary: ConversationSummary, val job: JobSlice? = null)
+/** A message a machine wrote into the chat; `type` is one of [MachineTypes]. */
+@Serializable data class MachineInfo(val type: String, val from: String? = null, val summary: String = "", val body: String? = null)
 @Serializable data class MessageEntry(val id: String, val kind: String, val at: String, val text: String,
-  val toolName: String? = null, val toolUseId: String? = null, val truncated: Boolean = false, val source: String? = null, val sidechain: Boolean = false)
+  val toolName: String? = null, val toolUseId: String? = null, val truncated: Boolean = false, val source: String? = null, val sidechain: Boolean = false,
+  val machine: MachineInfo? = null)
 @Serializable data class MessagesPage(val entries: List<MessageEntry>, val hasMore: Boolean, val cursor: Long, val end: Long)
 @Serializable data class FeedItem(val seq: Long, val kind: String, val conversationId: String, val title: String, val peerName: String, val at: String,
   val spoken: String? = null, val needs: String? = null, val messageId: String? = null,
@@ -49,6 +57,12 @@ object MessageKinds { const val USER = "user.text"; const val ASSISTANT = "assis
 @Serializable data class SpawnConversationRequest(val peerId: String, val prompt: String, val kind: String, val model: String? = null, val contract: String? = null,
   val clientId: String, val spokenAt: String? = null, val source: String? = null)
 @Serializable data class SpawnConversationResponse(val conversationId: String, val duplicate: Boolean = false)
+@Serializable data class ForkRequest(val clientId: String)
+@Serializable data class ForkResponse(val conversationId: String, val title: String = "", val reused: Boolean = false, val duplicate: Boolean = false)
+/** GET /app/latest: the phone app build the Mac offers. */
+@Serializable data class AppRelease(val available: Boolean = false, val versionCode: Int = 0, val versionName: String = "", val sizeBytes: Long = 0, val sha256: String = "", val builtAt: String = "")
+@Serializable data class AppTicketResponse(val url: String, val expiresAt: String = "")
+fun AppRelease.isNewerThan(installedVersionCode: Int): Boolean = available && versionCode > installedVersionCode
 @Serializable data class VocabularyResponse(val words: List<String>, val updatedAt: String)
 @Serializable data class MobileNotification(val id: String, val level: String, val title: String, val body: String? = null, val createdAt: String, val conversationId: String? = null, val peerName: String? = null)
 @Serializable data class ApiErrorBody(val error: String, val code: String)

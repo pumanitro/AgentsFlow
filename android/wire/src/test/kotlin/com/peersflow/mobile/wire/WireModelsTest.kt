@@ -1,7 +1,9 @@
 package com.peersflow.mobile.wire
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WireModelsTest {
@@ -24,6 +26,36 @@ class WireModelsTest {
     fun summaryDecodesWithAndWithoutModel() {
         assertNull(WireJson.decodeFromString(ConversationSummary.serializer(), "{$summaryBase}").model)
         assertEquals("opus", WireJson.decodeFromString(ConversationSummary.serializer(), """{$summaryBase,"model":"opus"}""").model)
+    }
+
+    @Test
+    fun summaryDecodesWithAndWithoutForkFields() {
+        val old = WireJson.decodeFromString(ConversationSummary.serializer(), "{$summaryBase}")
+        assertNull(old.forkOf)
+        assertFalse(old.pendingFork)
+        val copy = WireJson.decodeFromString(ConversationSummary.serializer(), """{$summaryBase,"forkOf":"c0","pendingFork":true}""")
+        assertEquals("c0", copy.forkOf)
+        assertTrue(copy.pendingFork)
+    }
+
+    @Test
+    fun messageEntryDecodesWithAndWithoutMachine() {
+        val base = """"id":"u1:0","kind":"machine","at":"x","text":"wp-1: done""""
+        assertNull(WireJson.decodeFromString(MessageEntry.serializer(), "{$base}").machine)
+        val full = WireJson.decodeFromString(MessageEntry.serializer(), """{$base,"machine":{"type":"teammate","from":"wp-1","summary":"done","body":"All done.","extra":1}}""")
+        assertEquals(MessageKinds.MACHINE, full.kind)
+        assertEquals(MachineInfo(MachineTypes.TEAMMATE, "wp-1", "done", "All done."), full.machine)
+        val bare = WireJson.decodeFromString(MessageEntry.serializer(), """{$base,"machine":{"type":"interrupt"}}""")
+        assertEquals(MachineInfo(MachineTypes.INTERRUPT), bare.machine)
+    }
+
+    @Test
+    fun appReleaseIsNewerOnlyWhenAvailableAndHigher() {
+        val r = AppRelease(available = true, versionCode = 12)
+        assertTrue(r.isNewerThan(11))
+        assertFalse(r.isNewerThan(12))
+        assertFalse(r.isNewerThan(13))
+        assertFalse(r.copy(available = false).isNewerThan(11))
     }
 
     @Test
