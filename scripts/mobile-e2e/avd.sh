@@ -26,7 +26,7 @@ case "${1:-}" in
   start)
     if running && booted; then echo "$SERIAL already running"; exit 0; fi
     if ! running; then
-      nohup "$EMULATOR" -avd "$AVD" -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim \
+      nohup "$EMULATOR" -avd "$AVD" -no-window -no-audio -gpu host -no-boot-anim \
         -no-snapshot -port 5600 > "$PF_TMP/emulator.log" 2>&1 &
       echo "emulator pid $!"
     fi

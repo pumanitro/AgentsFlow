@@ -102,7 +102,7 @@ prepare() {
   echo $! > "$ROOT/answerer.pid"
   # No sound comes out of this Mac and its microphone is not used: the emulated sound card runs, connected to nothing.
   # The dead DNS server keeps the phone from reaching api.openai.com; the Mac is addressed by number (10.0.2.2).
-  "$EMULATOR" -avd "$AVD" -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot -port 5600 \
+  "$EMULATOR" -avd "$AVD" -no-window -no-audio -gpu host -no-boot-anim -no-snapshot -port 5600 \
     -dns-server 127.0.0.1 > "$ROOT/emulator.log" 2>&1 &
   echo $! > "$ROOT/emulator.pid"
   poll 60 grep -q listening "$ROOT/standin.log" && poll 90 grep -q listening "$ROOT/answerer.log" || { die "stand-in or answerer did not start"; return 1; }
