@@ -17,6 +17,8 @@ import com.peersflow.mobile.wire.fakes.FakeServerStatus
 import com.peersflow.mobile.wire.fakes.FakeVoiceEngine
 import com.peersflow.mobile.wire.fakes.InMemoryConversationRepository
 import com.peersflow.mobile.wire.fakes.InMemorySessionStore
+import com.peersflow.mobile.ui.main.ComposerImage
+import com.peersflow.mobile.ui.main.RecordingState
 import com.peersflow.mobile.wire.fakes.SilentAudioSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,6 +53,12 @@ private class RecordingRepository(
 
     val starts = mutableListOf<StartChat>()
     val sends = mutableListOf<Send>()
+    val images = mutableListOf<List<com.peersflow.mobile.wire.ImageAttachment>>()
+
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String?, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
+        this.images += images
+        return startChat(peerId, prompt, kind, spokenAt, source, model)
+    }
 
     override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String): SendResult {
         starts += StartChat(peerId, prompt, kind, spokenAt, source)
@@ -64,6 +72,7 @@ private class RecordingRepository(
     }
 
     override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
+        this.images += images
         sends += Send(id, text, source)
         return result
     }
@@ -690,5 +699,44 @@ class HiLisaViewModelTest {
         assertEquals(Phase.Stopped(HiLisaViewModel.RECOGNITION_FAILED), vm.state.value.phase)
         assertEquals("c-new", (vm.state.value.target as Target.Continue).conversationId)
         assertEquals(false, vm.state.value.closeRequested)
+    }
+
+    // ---- the typed card has the shared composer ----
+
+    private val photo = ComposerImage("a", com.peersflow.mobile.wire.ImageAttachment("image/jpeg", "AAAA"))
+
+    @Test fun typedCardSendsPhotosAndKeepsThemWhenItFails() = vmTest {
+        repo.result = SendResult.Failed("boom")
+        val vm = vm()
+        vm.start(typed = "")
+        runCurrent()
+        assertEquals(listOf(lisa.id), inner.skillRequests)   // the "/" list
+        vm.addImages(listOf(photo))
+        vm.sendTyped()
+        runCurrent()
+        vm.retry()
+        assertEquals(listOf(photo), vm.state.value.composerState.attachments)
+        repo.result = SendResult.Sent("fake")
+        vm.sendTyped()
+        runCurrent()
+        assertEquals(listOf(listOf(photo.attachment), listOf(photo.attachment)), repo.images)
+        assertTrue(vm.state.value.attachments.isEmpty())
+    }
+
+    @Test fun typedCardDictatesUntilStoppedAndOnlySendSends() = vmTest {
+        val vm = vm()
+        vm.start(typed = "please")
+        runCurrent()
+        vm.startDictation()
+        advanceTimeBy(30 * 60_000L)
+        assertTrue(vm.state.value.recording is RecordingState.Listening)
+        vm.stopDictation()
+        runCurrent()
+        assertEquals(Phase.Typing("please fake transcript"), vm.state.value.phase)
+        assertTrue(repo.starts.isEmpty())
+        vm.startDictation()
+        vm.cancelAndClose()
+        assertEquals(RecordingState.Idle, vm.state.value.recording)
+        assertEquals(false, VoiceTurn.micOpen.value)
     }
 }

@@ -32,8 +32,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,11 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +59,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.peersflow.mobile.ui.main.Composer
+import com.peersflow.mobile.ui.main.ComposerActions
+import com.peersflow.mobile.ui.main.ComposerState
 import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.ModelCatalog
 import com.peersflow.mobile.wire.Palette
@@ -113,7 +116,7 @@ fun HiLisaOverlay(vm: HiLisaViewModel, onClose: () -> Unit) {
                 when (val p = st.phase) {
                     is Phase.Listening -> ListeningBody(p.partial, st.mic, st.followUp, onTap = vm::tapToStop)
                     is Phase.Confirm -> ConfirmBody(p, st.canContinue, vm)
-                    is Phase.Typing -> TypingBody(p.text, agentName, vm)
+                    is Phase.Typing -> TypingBody(p.text, st.composerState, agentName, vm)
                     is Phase.Stopped -> StoppedBody(p.msg, vm)
                     Phase.Sending -> SendingBody()
                     is Phase.Done -> DoneBody(p, vm, onClose)
@@ -312,22 +315,28 @@ private fun ConfirmBody(p: Phase.Confirm, canContinue: Boolean, vm: HiLisaViewMo
     }
 }
 
+/** The same composer as in a chat: text, photos, camera, microphone, "/" list, Send. */
 @Composable
-private fun TypingBody(text: String, agentName: String?, vm: HiLisaViewModel) {
-    OutlinedTextField(
-        value = text,
-        onValueChange = vm::updateTyping,
-        minLines = 3,
-        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 18.sp, color = OnBg),
-        placeholder = { Text("Type what ${agentName ?: "LISA"} should do", color = Muted) },
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = Primary,
-            unfocusedBorderColor = Outline,
-            cursorColor = Primary,
-            focusedTextColor = OnBg,
-            unfocusedTextColor = OnBg,
-        ),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).testTag("hilisa_edit"),
+private fun TypingBody(text: String, composer: ComposerState, agentName: String?, vm: HiLisaViewModel) {
+    val actions = remember(vm) {
+        ComposerActions(
+            onText = vm::updateTyping, onSend = vm::sendTyped,
+            onMicDown = vm::startDictation, onMicUp = vm::stopDictation, onMicCancel = vm::cancelDictation,
+            onCancelConfirm = {}, onEditConfirm = {},   // dictation goes into the text here, there is no countdown
+            onLeave = vm::leaveDictation, onPickImages = {}, onAddImages = vm::addImages, onRemoveImage = vm::removeImage,
+            onImageError = vm::imageError, onDismissRecordingError = vm::dismissRecordingError,
+        )
+    }
+    Composer(
+        composer, actions, remember { FocusRequester() },
+        placeholder = "What should ${agentName ?: "LISA"} do?",
+        background = Color.Transparent,
+        // The composer keeps its own margin; here the card already has one.
+        modifier = Modifier.layout { measurable, c ->
+            val edge = 12.dp.roundToPx()
+            val p = measurable.measure(c.copy(minWidth = 0, maxWidth = c.maxWidth + 2 * edge))
+            layout(c.maxWidth, p.height) { p.place(-edge, 0) }
+        },
     )
     // Mirror of the current text for automation (uiautomator reads hilisa_partial in every phase).
     Text(
@@ -337,17 +346,10 @@ private fun TypingBody(text: String, agentName: String?, vm: HiLisaViewModel) {
         maxLines = 1,
         modifier = Modifier.height(1.dp).testTag("hilisa_partial"),
     )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton(onClick = { vm.cancelAndClose() }, border = BorderStroke(1.dp, Outline), modifier = Modifier.weight(1f).testTag("hilisa_cancel")) {
-            Text("Cancel", color = OnBg)
-        }
-        Button(
-            onClick = { vm.send(text) },
-            enabled = text.isNotBlank(),
-            colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Bg, disabledContainerColor = SurfaceVar, disabledContentColor = Muted),
-            modifier = Modifier.weight(1.3f).testTag("hilisa_send"),
-        ) { Text("Send", fontWeight = FontWeight.Bold) }
-    }
+    OutlinedButton(
+        onClick = { vm.cancelAndClose() }, border = BorderStroke(1.dp, Outline),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("hilisa_cancel"),
+    ) { Text("Cancel", color = OnBg) }
 }
 
 /** The microphone is off: says so, with talking again as the one obvious next step. */

@@ -35,6 +35,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.peersflow.mobile.wire.ConnectionState
 import com.peersflow.mobile.wire.DeliveryStage
 import com.peersflow.mobile.wire.SendOps
 
@@ -52,7 +53,8 @@ fun NewChatScreen(vm: NewChatViewModel, onBack: () -> Unit, onOpenChat: (String)
     NewChatContent(
         state, onBack,
         NewChatActions(
-            onText = vm::setText, onSend = vm::send, onMicDown = vm::startListening, onMicUp = vm::stopListening,
+            onText = vm::setText, onSend = vm::send, onLeave = vm::leave, onAddImages = vm::addImages, onRemoveImage = vm::removeImage,
+            onImageError = vm::imageError, onMicDown = vm::startListening, onMicUp = vm::stopListening,
             onMicCancel = vm::cancelListening, onPickAgent = vm::pickAgent, onPickModel = vm::pickModel,
             onToastDismissed = vm::dismissToast, onRetry = vm::retry, onDelete = vm::deleteDelivery,
             onDismissRecordingError = vm::dismissRecordingError,
@@ -63,6 +65,10 @@ fun NewChatScreen(vm: NewChatViewModel, onBack: () -> Unit, onOpenChat: (String)
 internal class NewChatActions(
     val onText: (String) -> Unit = {},
     val onSend: () -> Unit = {},
+    val onLeave: () -> Unit = {},
+    val onAddImages: (List<ComposerImage>) -> Unit = {},
+    val onRemoveImage: (String) -> Unit = {},
+    val onImageError: (String) -> Unit = {},
     val onMicDown: () -> Unit = {},
     val onMicUp: () -> Unit = {},
     val onMicCancel: () -> Unit = {},
@@ -93,11 +99,11 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
         null -> Unit
     }
 
-    // The shared composer reads a ChatUiState; the draft fills only the parts it uses.
-    val composerState = ChatUiState(composer = state.text, connection = state.connection, recording = state.recording, sending = state.sending, skills = state.skills)
+    val composerState = ComposerState(state.text, state.attachments, state.recording, greyed = state.connection != ConnectionState.ONLINE, skills = state.skills)
     val composerActions = ComposerActions(
         onText = actions.onText, onSend = actions.onSend, onMicDown = actions.onMicDown, onMicUp = actions.onMicUp,
-        onMicCancel = actions.onMicCancel, onCancelConfirm = {}, onEditConfirm = {}, onStop = {}, onDone = {}, onReopen = {},
+        onMicCancel = actions.onMicCancel, onCancelConfirm = {}, onEditConfirm = {},   // dictation goes into the text here, there is no countdown
+        onLeave = actions.onLeave, onPickImages = {}, onAddImages = actions.onAddImages, onRemoveImage = actions.onRemoveImage, onImageError = actions.onImageError,
         onDismissRecordingError = actions.onDismissRecordingError,
     )
 
@@ -124,14 +130,18 @@ internal fun NewChatContent(state: NewChatUiState, onBack: () -> Unit, actions: 
             if (!state.sending) Column {
                 HorizontalDivider(color = UiColors.outline, thickness = 1.5.dp)
                 Composer(
-                    composerState, composerActions, focus, showPhoto = false,
+                    composerState, composerActions, focus,
                     placeholder = stringResource(R.string.newchat_placeholder),
-                    leadingTools = {
+                    // Who gets it goes above the text, as in a mail; the tools below are those of every chat.
+                    header = {
                         ToolChip(
                             stringResource(R.string.newchat_agent_chip, state.agentName.ifBlank { "—" }), "newchat_agent_chip",
                             onClick = { sheet = ToolSheet.AGENT },
+                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp),
                             clickLabel = stringResource(R.string.agent_pick),
                         )
+                    },
+                    info = {
                         ToolChip(state.modelLabel, "chat_model_chip", onClick = { sheet = ToolSheet.MODEL },
                             clickLabel = stringResource(R.string.model_pick))
                     },

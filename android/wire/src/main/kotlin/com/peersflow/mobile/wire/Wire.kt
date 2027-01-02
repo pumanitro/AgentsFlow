@@ -44,7 +44,8 @@ object SendStages { const val RECEIVED = "received"; const val STARTING = "start
   val questions: List<JobQuestion> = emptyList(), val suggestedReply: String? = null)   // kind: "outcome"; an older Mac build may still send other kinds, the app ignores them
 @Serializable data class Outage(val from: String, val to: String, val clean: Boolean)
 @Serializable data class ServerHealth(val ok: Boolean = true, val hostname: String, val appVersion: String, val cliVersion: String = "", val uptimeSec: Long = 0,
-  val now: String, val devMode: Boolean = false, val paused: Boolean = false, val load1: Double? = null, val lastOutage: Outage? = null)
+  val now: String, val devMode: Boolean = false, val paused: Boolean = false, val load1: Double? = null, val lastOutage: Outage? = null,
+  val features: List<String> = emptyList())
 @Serializable data class DeviceInfo(val id: String, val name: String, val scopes: List<String>, val createdAt: String, val lastSeenAt: String)
 @Serializable data class MeResponse(val device: DeviceInfo, val server: ServerHealth, val voicePeerId: String? = null)
 @Serializable data class PairRequest(val code: String, val deviceName: String)
@@ -55,7 +56,9 @@ object SendStages { const val RECEIVED = "received"; const val STARTING = "start
 @Serializable data class AnswerRequest(val questionId: String? = null, val text: String, val source: String? = null, val clientId: String)
 @Serializable data class ReplyResponse(val ok: Boolean, val via: String? = null, val error: String? = null, val duplicate: Boolean = false)
 @Serializable data class SpawnConversationRequest(val peerId: String, val prompt: String, val kind: String, val model: String? = null, val contract: String? = null,
-  val clientId: String, val spokenAt: String? = null, val source: String? = null)
+  val clientId: String, val spokenAt: String? = null, val source: String? = null, val images: List<ImageAttachment> = emptyList())
+/** What a Mac may offer beyond the first version ([ServerHealth.features]). */
+object ServerFeatures { const val SPAWN_IMAGES = "spawn-images" }
 @Serializable data class SpawnConversationResponse(val conversationId: String, val duplicate: Boolean = false)
 @Serializable data class ForkRequest(val clientId: String)
 @Serializable data class ForkResponse(val conversationId: String, val title: String = "", val reused: Boolean = false, val duplicate: Boolean = false)

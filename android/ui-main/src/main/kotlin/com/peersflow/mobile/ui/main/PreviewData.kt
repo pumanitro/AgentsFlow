@@ -74,8 +74,8 @@ internal object PreviewData {
     )
 
 
-    val noActions = ComposerActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {})
-    val noChatActions = ChatActions(noActions, {}, {}, {}, {}, {})
+    val noActions = ComposerActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+    val noChatActions = ChatActions(noActions, {}, {}, {}, {}, {}, {}, {}, {})
 
     /** A pinned chat whose agent finished its turn: top bar shows Mark done. */
     val idleChatState = chatState.copy(detail = ConversationDetail(summaries[0].copy(state = "idle"), JobSlice(state = "idle")))

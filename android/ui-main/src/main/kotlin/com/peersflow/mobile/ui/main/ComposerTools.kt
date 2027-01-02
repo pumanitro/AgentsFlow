@@ -75,7 +75,7 @@ internal fun ToolChip(text: String, tag: String, onClick: () -> Unit, modifier: 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(text, color = UiColors.onBg, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).widthIn(max = 160.dp))
             Icon(Icons.Filled.ArrowDropDown, null, tint = UiColors.onBg, modifier = Modifier.size(18.dp))
         }
     }

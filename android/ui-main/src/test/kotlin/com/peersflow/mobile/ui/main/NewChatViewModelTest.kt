@@ -344,4 +344,58 @@ class NewChatViewModelTest {
         assertEquals(RecordingState.Idle, vm.state.value.recording)
         assertTrue(r.modelStarts.isEmpty())
     }
+
+    // ---- the same composer as in a chat ----
+
+    @Test fun photosGoWithTheFirstMessageAlsoWithoutText() = runTest(dispatcher) {
+        for (text in listOf("what is this", "")) {
+            val r = repo().apply { startResult = SendResult.Sent(null, "c9") }
+            val vm = draft(r)
+            vm.setText(text)
+            vm.addImages(listOf(photo("a"), photo("b")))
+            vm.removeImage("b")
+            assertTrue(vm.state.value.canSend)
+            vm.send()
+            advanceUntilIdle()
+            assertEquals(listOf(listOf(photo("a").attachment)), r.base.startedImages)
+            assertEquals(text, r.modelStarts.single()[1])
+            assertTrue(vm.state.value.attachments.isEmpty())
+            assertEquals(1, ChatHandoff.take("c9")?.delivery?.imageCount)
+        }
+    }
+
+    @Test fun aFailedStartGivesThePhotosBackAndRetryCarriesThem() = runTest(dispatcher) {
+        val r = repo().apply { startResult = SendResult.Failed("no") }
+        val vm = draft(r)
+        vm.addImages(listOf(photo("a")))
+        vm.send()
+        advanceUntilIdle()
+        assertEquals(listOf("a"), vm.state.value.attachments.map { it.id })
+        vm.retry()
+        advanceUntilIdle()
+        assertEquals(2, r.base.startedImages.size)
+        assertEquals(listOf("a"), vm.state.value.attachments.map { it.id })
+        vm.deleteDelivery()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.attachments.isEmpty())
+    }
+
+    @Test fun atMostSixPhotos() = runTest(dispatcher) {
+        val vm = draft(repo())
+        vm.addImages((1..7).map { photo("$it") })
+        assertEquals(6, vm.state.value.attachments.size)
+        assertEquals(TOO_MANY_PHOTOS, vm.state.value.toast?.message)
+    }
+
+    @Test fun neitherAPauseNorTimeEndsARecording() = runTest(dispatcher) {
+        val voice = FakeVoiceEngine()
+        val vm = draft(repo(), voice = voice)
+        vm.startListening()
+        voice.pause()
+        advanceTimeBy(30 * 60_000L)
+        assertTrue(vm.state.value.recording is RecordingState.Listening)
+        vm.stopListening()
+        advanceUntilIdle()
+        assertEquals("fake transcript", vm.state.value.text)
+    }
 }

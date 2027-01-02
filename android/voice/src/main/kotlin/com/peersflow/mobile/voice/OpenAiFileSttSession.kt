@@ -28,29 +28,25 @@ internal class OpenAiFileSttSession(
     private val log: VoiceLog,
 ) : SttSession {
     private val frames = ArrayDeque<ShortArray>()
-    private var samples = 0L
-    private var warned = false
     @Volatile private var cancelled = false
     override val partial: StateFlow<String> = MutableStateFlow("")
 
     override suspend fun feed(pcm16: ShortArray) {
         synchronized(frames) {
             frames.addLast(pcm16)
-            samples += pcm16.size
-            while (samples > MAX_SAMPLES && frames.size > 1) {
-                samples -= frames.removeFirst().size
-                if (!warned) {
-                    warned = true
-                    log.log("openai-file: clip over 25 MB, dropping the oldest audio")
-                }
-            }
         }
     }
 
     override suspend fun finish(): SttResult {
         if (cancelled) throw SttUnavailable("cancelled")
         val apiKey = key()?.takeIf { it.isNotBlank() } ?: throw SttUnavailable("no OpenAI key")
-        val pcm = synchronized(frames) { PcmUtil.concat(frames.toList()) }
+        // One upload holds 25 MB (under 9 minutes), so a long recording goes in parts.
+        val parts = parts(synchronized(frames) { frames.toList() }, PART_SECONDS * config.sampleRate, QUIET_SECONDS * config.sampleRate)
+        val done = parts.map { transcribe(apiKey, PcmUtil.concat(it)) }
+        return SttResult(done.map { it.text }.filter { it.isNotEmpty() }.joinToString(" "), done.firstNotNullOfOrNull { it.language }, "openai-file", done.sumOf { it.durationMs })
+    }
+
+    private suspend fun transcribe(apiKey: String, pcm: ShortArray): SttResult {
         val wav = WavCodec.write(pcm, config.sampleRate)
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
@@ -101,7 +97,31 @@ internal class OpenAiFileSttSession(
     }
 
     companion object {
-        /** 25 MB upload cap minus the 44-byte header, in 16-bit samples. */
-        const val MAX_SAMPLES = (25L * 1000 * 1000 - 44) / 2
+        const val PART_SECONDS = 240
+        const val QUIET_SECONDS = 15
+
+        /** Splits at the quietest frame near the end of each part, so a word is not cut in half. At least one part. */
+        fun parts(frames: List<ShortArray>, maxSamples: Int, quietSamples: Int): List<List<ShortArray>> {
+            val out = ArrayList<List<ShortArray>>()
+            var from = 0
+            while (true) {
+                var to = from
+                var n = 0
+                while (to < frames.size && n + frames[to].size <= maxSamples) n += frames[to++].size
+                if (to == frames.size) return out.apply { add(frames.subList(from, to)) }
+                if (to == from) to++   // one frame longer than a part
+                var best = to
+                var quiet = Double.MAX_VALUE
+                var back = 0
+                for (i in to - 1 downTo from + 1) {
+                    back += frames[i].size
+                    if (back > quietSamples) break
+                    val level = Vad.rms(frames[i])
+                    if (level < quiet) { quiet = level; best = i }
+                }
+                out += frames.subList(from, best)
+                from = best
+            }
+        }
     }
 }

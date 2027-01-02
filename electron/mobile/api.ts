@@ -404,13 +404,19 @@ export function registerRoutes(ctx: ApiContext): void {
   server.addRoute('POST', '/conversations', 'talk', async (r) => {
     const b = bodyOf(r);
     const peerId = reqStr(b.peerId, 'peerId', 1, 200);
-    const prompt = reqStr(b.prompt, 'prompt', 1, MAX_TEXT);
+    const images = parseImages(b.images);
+    const typed = reqStr(b.prompt, 'prompt', images.length ? 0 : 1, MAX_TEXT);
     if (b.kind !== 'chat' && b.kind !== 'voice') throw new HttpError(400, 'bad_request', 'kind must be chat or voice');
     const kind = b.kind;
     const clientId = reqStr(b.clientId, 'clientId', 1, MAX_CLIENT_ID);
     const model = optStr(b.model, 'model', 100) || undefined;   // "" = the CLI default
     const contract = contractOf(b.contract);
     const spokenAt = optStr(b.spokenAt, 'spokenAt', 64);
+    // Same as a reply: the photos are saved on the Mac and the agent gets their paths in the text.
+    const prompt = composeWithImages(typed, saveImages(deps.userDataDir, clientId, images));
+    // A typed chat keeps no title here, so the desktop names it from its text as always.
+    const words = typed.trim().slice(0, 80);
+    const title = images.length && (kind === 'voice' || !words) ? words || 'Photo' : undefined;
     const key = `spawn:${clientId}`;
     const running = inflight.get(key) as Promise<SpawnConversationResponse> | undefined;
     if (running) { const res = await running; return { ...res, duplicate: true }; }
@@ -433,7 +439,7 @@ export function registerRoutes(ctx: ApiContext): void {
         ctx.progress(r.device?.id, { clientId, op: 'spawn', stage, ...more });
       tell('received');
       try {
-        const out = await spawnOnce(r, b, { peerId, prompt, kind, model, contract, spokenAt, key, onCreated: (conversationId) => tell('starting', { conversationId }) });
+        const out = await spawnOnce(r, b, { peerId, prompt, title, kind, model, contract, spokenAt, key, onCreated: (conversationId) => tell('starting', { conversationId }) });
         tell('delivered', { conversationId: out.conversationId });
         return out;
       } catch (e) {
@@ -442,7 +448,7 @@ export function registerRoutes(ctx: ApiContext): void {
       }
     });
   });
-  const spawnOnce = async (r: RouteCtx, b: Record<string, unknown>, a: { peerId: string; prompt: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract; spokenAt?: string; key: string; onCreated: (conversationId: string) => void }): Promise<SpawnConversationResponse> => {
+  const spawnOnce = async (r: RouteCtx, b: Record<string, unknown>, a: { peerId: string; prompt: string; title?: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract; spokenAt?: string; key: string; onCreated: (conversationId: string) => void }): Promise<SpawnConversationResponse> => {
     const { peerId, prompt, kind, model, contract, spokenAt, key } = a;
     const dir = deps.store.getDirectories().find((d) => d.id === peerId);
     if (!dir) throw new HttpError(404, 'not_found', 'no such peer');
@@ -457,12 +463,12 @@ export function registerRoutes(ctx: ApiContext): void {
         prompt: hasVoiceTaskSkill(dir.path, deps.env)
           ? `/voice-task ${spoken}\n\nspokenAt: ${at}`
           : `${VOICE_TASK_INLINE}\n\nTask (spoken on the phone at ${at}): ${spoken}`,
-        title: spoken.slice(0, 80),
+        title: a.title ?? spoken.slice(0, 80),
         chatKind: 'voice',
         contract: contract ?? 'until-done',
       };
     } else {
-      req = { prompt, chatKind: 'chat', contract };
+      req = { prompt, title: a.title, chatKind: 'chat', contract };
     }
     ctx.idem.set(key, { pending: true, at: nowMs(ctx), title: (req.title ?? prompt).trim().slice(0, 80) });
     ctx.idem.flushSync();

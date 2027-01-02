@@ -467,4 +467,72 @@ class ChatViewModelTest {
         assertEquals("Default", vm.state.value.modelLabel)
         assertEquals("the chat is not running", vm.state.value.toast?.message)
     }
+
+    // ---- the microphone stops only when the user stops it ----
+
+    @Test fun neitherAPauseNorTimeEndsARecording() = runTest(dispatcher) {
+        val repo = repo()
+        val voice = FakeVoiceEngine()
+        val vm = chat(repo, voice)
+        vm.startListening()
+        voice.pause()
+        advanceTimeBy(30 * 60_000L)
+        assertTrue(vm.state.value.recording is RecordingState.Listening)
+        assertTrue(repo.sends.isEmpty())
+        vm.stopListening()
+        advanceUntilIdle()
+        assertEquals(listOf(Triple("c1", "fake transcript", Sources.VOICE)), repo.sends)
+        assertEquals(1, voice.turns)
+    }
+
+    @Test fun aRecordingThatBreaksOffKeepsTheWordsAndSendsNothing() = runTest(dispatcher) {
+        for (how in listOf("engine", "left the app")) {
+            val repo = repo()
+            val voice = FakeVoiceEngine()
+            val vm = chat(repo, voice)
+            vm.startListening()
+            runCurrent()
+            if (how == "engine") voice.breakOff() else vm.leave()
+            advanceUntilIdle()
+            assertEquals(how, "fake transcript", vm.state.value.composer)
+            assertEquals(how, RecordingState.Idle, vm.state.value.recording)
+            assertTrue(how, repo.sends.isEmpty())
+        }
+    }
+
+    @Test fun aSpokenMessageTakesTheTypedTextAndThePhotosAlong() = runTest(dispatcher) {
+        val repo = repo()
+        val vm = chat(repo)
+        vm.setComposer("look:")
+        vm.addImages(listOf(photo("a")))
+        vm.startListening()
+        vm.stopListening()
+        advanceUntilIdle()
+        assertEquals(listOf(Triple("c1", "look: fake transcript", Sources.VOICE)), repo.sends)
+        assertEquals(listOf(listOf(photo("a").attachment)), repo.sentImages)
+        assertEquals("", vm.state.value.composer)
+        assertTrue(vm.state.value.attachments.isEmpty())
+    }
+
+    @Test fun sendWhileRecordingSendsWhatWasSaidAtOnce() = runTest(dispatcher) {
+        val repo = repo()
+        val vm = chat(repo)
+        vm.startListening()
+        vm.send()
+        runCurrent()
+        assertEquals("fake transcript", repo.sends.single().second)
+    }
+
+    @Test fun aMessageWithPhotosCanMoveToANewChat() = runTest(dispatcher) {
+        val repo = repo()
+        repo.show(delivery("k1", DeliveryStage.FAILED, text = "look", notRunning = true, imageCount = 1))
+        val vm = chat(repo)
+        vm.startNewChat("k1")      // the photos are gone: nothing may be dropped silently
+        advanceUntilIdle()
+        assertTrue(repo.modelStarts.isEmpty())
+        repo.base.heldImages["k1"] = listOf(photo("a").attachment)
+        vm.startNewChat("k1")
+        advanceUntilIdle()
+        assertEquals(listOf(listOf(photo("a").attachment)), repo.base.startedImages)
+    }
 }

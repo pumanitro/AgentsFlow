@@ -94,14 +94,16 @@ fun ChatScreen(
                 onMicCancel = vm::cancelListening,
                 onCancelConfirm = vm::cancelConfirm,
                 onEditConfirm = vm::editConfirm,
-                onStop = vm::stop,
-                onDone = vm::done,
-                onReopen = vm::reopen,
+                onLeave = vm::leave,
+                onPickImages = vm::cancelConfirm,
                 onAddImages = vm::addImages,
                 onRemoveImage = vm::removeImage,
                 onImageError = vm::imageError,
                 onDismissRecordingError = vm::dismissRecordingError,
             ),
+            onStop = vm::stop,
+            onDone = vm::done,
+            onReopen = vm::reopen,
             onLoadOlder = vm::loadOlder,
             onToggleThinking = vm::toggleThinking,
             onToggleTool = vm::toggleTool,
@@ -119,6 +121,9 @@ fun ChatScreen(
 
 internal class ChatActions(
     val composer: ComposerActions,
+    val onStop: () -> Unit,
+    val onDone: () -> Unit,
+    val onReopen: () -> Unit,
     val onLoadOlder: () -> Unit,
     val onToggleThinking: () -> Unit,
     val onToggleTool: (String) -> Unit,
@@ -164,7 +169,7 @@ internal fun ChatContent(state: ChatUiState, onBack: () -> Unit, actions: ChatAc
         bottomBar = {
             Column {
                 HorizontalDivider(color = UiColors.outline, thickness = 1.dp)
-                Composer(state, actions.composer, focus, info = {
+                Composer(state.composerState, actions.composer, focus, info = {
                     // Not known yet is not "Default".
                     if (state.detail != null || state.modelOverride != null) {
                         ToolChip(state.modelLabel, "chat_model_chip", onClick = { modelSheet = true }, clickLabel = stringResource(R.string.model_pick))
@@ -201,7 +206,7 @@ private fun ChatTopBar(state: ChatUiState, onBack: () -> Unit, actions: ChatActi
             text = { Text(when (what) { "done" -> "It moves to History on the Mac and the phone."; "reopen" -> "It goes back to the pinned list."; else -> "The agent stops working on it now." }, color = UiColors.muted) },
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = {
-                    when (what) { "done" -> actions.composer.onDone(); "reopen" -> actions.composer.onReopen(); else -> actions.composer.onStop() }
+                    when (what) { "done" -> actions.onDone(); "reopen" -> actions.onReopen(); else -> actions.onStop() }
                     confirm = null
                 }) { Text(when (what) { "done" -> "Mark done"; "reopen" -> "Reopen"; else -> "Stop" }, color = if (what == "stop") UiColors.err else UiColors.primary, fontWeight = FontWeight.Bold) }
             },
@@ -425,7 +430,7 @@ private fun ChatOfflinePreview() = UiMainTheme {
     Column(Modifier.background(UiColors.bg), verticalArrangement = Arrangement.Bottom) {
         Composer(
             PreviewData.chatState.copy(connection = com.peersflow.mobile.wire.ConnectionState.MAC_OFF,
-                recording = RecordingState.Listening("check the bu")),
+                recording = RecordingState.Listening("check the bu")).composerState,
             PreviewData.noActions,
             FocusRequester(),
         )

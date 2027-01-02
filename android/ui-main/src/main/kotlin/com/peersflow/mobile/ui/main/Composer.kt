@@ -1,6 +1,5 @@
 package com.peersflow.mobile.ui.main
 
-import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,7 +15,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.PhotoCamera
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
@@ -26,7 +35,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,8 +100,19 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Callbacks of the bottom bar, grouped so the screen passes one object. */
-internal class ComposerActions(
+/** What the message composer shows. Every screen that takes a message fills this one, so none of them can lack a tool. */
+data class ComposerState(
+    val text: String = "",
+    val attachments: List<ComposerImage> = emptyList(),
+    val recording: RecordingState = RecordingState.Idle,
+    /** The Mac is away: messages wait on the phone. */
+    val greyed: Boolean = false,
+    /** Slash commands + skills of the agent, for the "/" list. */
+    val skills: List<SkillSummary> = emptyList(),
+)
+
+/** What the user can do in the composer. No defaults: a screen that forgets one does not compile. */
+class ComposerActions(
     val onText: (String) -> Unit,
     val onSend: () -> Unit,
     val onMicDown: () -> Unit,
@@ -97,41 +120,47 @@ internal class ComposerActions(
     val onMicCancel: () -> Unit,
     val onCancelConfirm: () -> Unit,
     val onEditConfirm: () -> Unit,
-    val onStop: () -> Unit,
-    val onDone: () -> Unit,
-    val onReopen: () -> Unit,
-    val onAddImages: (List<ComposerImage>) -> Unit = {},
-    val onRemoveImage: (String) -> Unit = {},
-    val onImageError: (String) -> Unit = {},
-    val onDismissRecordingError: () -> Unit = {},
+    /** The app went to the background while recording. */
+    val onLeave: () -> Unit,
+    /** The camera or the gallery is about to open: nothing may be sent behind it. */
+    val onPickImages: () -> Unit,
+    val onAddImages: (List<ComposerImage>) -> Unit,
+    val onRemoveImage: (String) -> Unit,
+    val onImageError: (String) -> Unit,
+    val onDismissRecordingError: () -> Unit,
 )
 
 /**
- * The bottom bar: one rounded box holding the text (full width) and, under it, the tool row —
- * photo buttons or [leadingTools] on the left, [info] and the mic / send slot on the right.
+ * The one place to write a message: one rounded box holding the text (full width) and, under it, the tool row —
+ * camera and photos on the left, [info] and the mic / send slot on the right. [header] goes above the text.
  */
 @Composable
-internal fun Composer(
-    state: ChatUiState,
+fun Composer(
+    state: ComposerState,
     actions: ComposerActions,
     focus: FocusRequester,
     modifier: Modifier = Modifier,
-    showPhoto: Boolean = true,
     placeholder: String? = null,
-    leadingTools: (@Composable RowScope.() -> Unit)? = null,
+    background: Color = UiColors.bg,
+    header: (@Composable () -> Unit)? = null,
     info: (@Composable () -> Unit)? = null,
 ) {
     // Text set from outside (dictation) puts the cursor at the end; typing keeps it where it is.
-    var field by remember { mutableStateOf(TextFieldValue(state.composer, TextRange(state.composer.length))) }
-    var seen by remember { mutableStateOf(state.composer) }
-    if (seen != state.composer) {
-        seen = state.composer
-        if (field.text != state.composer) field = TextFieldValue(state.composer, TextRange(state.composer.length))
+    var field by remember { mutableStateOf(TextFieldValue(state.text, TextRange(state.text.length))) }
+    val typed = remember { TypedText(state.text) }
+    if (typed.setFromOutside(state.text)) {
+        if (field.text != state.text) field = TextFieldValue(state.text, TextRange(state.text.length))
     }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val boxShape = RoundedCornerShape(20.dp)
-    Column(modifier.fillMaxWidth().background(UiColors.bg).navigationBarsPadding().imePadding()) {
+    KeepScreenOn(state.recording is RecordingState.Listening)
+    val activity = LocalContext.current.activity()
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        // Turning the phone stops the screen for a moment too; that must not end a recording.
+        if (activity?.isChangingConfigurations != true) actions.onLeave()
+    }
+    Column(modifier.fillMaxWidth().background(background).navigationBarsPadding().imePadding()) {
         if (state.greyed) {
             Text(
                 stringResource(R.string.chat_mac_off),
@@ -150,20 +179,23 @@ internal fun Composer(
                 val text = field.text.replaceRange(slash.first, field.selection.start, skill.invocation + " ")
                 val cursor = slash.first + skill.invocation.length + 1
                 field = TextFieldValue(text, TextRange(cursor))
+                typed.report(text)
                 actions.onText(text)
             }
         }
         AttachmentStrip(state.attachments, actions.onRemoveImage)
-        val canSend = state.composer.isNotBlank() || state.attachments.isNotEmpty()
+        // While recording Send means: that was all, send it.
+        val canSend = state.text.isNotBlank() || state.attachments.isNotEmpty() || state.recording is RecordingState.Listening
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                 .background(UiColors.surface, boxShape)
                 .border(if (focused) 2.dp else 1.5.dp, if (focused) UiColors.primary else UiColors.outline, boxShape)
                 .testTag("chat_composer_box"),
         ) {
+            header?.invoke()
             BasicTextField(
                 value = field,
-                onValueChange = { v -> field = v; if (v.text != state.composer) actions.onText(v.text) },
+                onValueChange = { v -> field = v; if (typed.report(v.text)) actions.onText(v.text) },
                 maxLines = 8,
                 textStyle = TextStyle(color = UiColors.onBg, fontSize = 16.sp, lineHeight = 22.sp),
                 cursorBrush = SolidColor(UiColors.primary),
@@ -182,20 +214,10 @@ internal fun Composer(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (showPhoto) {
-                    CameraButton(state.attachments.size, actions)
-                    PhotoButton(state.attachments.size, actions)
-                }
-                // The chips take all the free width (scrolling sideways if ever too wide); without them a spacer does.
-                if (leadingTools != null) {
-                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) { leadingTools() }
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                info?.invoke()
-                Spacer(Modifier.width(8.dp))
+                CameraButton(state.attachments.size, actions)
+                PhotoButton(state.attachments.size, actions)
+                // Takes what is left, so a long model name shortens itself instead of pushing the mic out.
+                Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterEnd) { info?.invoke() }
                 // Mic stays in reach while typing (dictate more), Send joins it once there is something to send.
                 MicButton(state.recording, actions)
                 if (canSend) {
@@ -276,7 +298,8 @@ private fun SendButton(onSend: () -> Unit) {
 private fun CameraButton(count: Int, actions: ComposerActions) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pending by remember { mutableStateOf<android.net.Uri?>(null) }
+    // Saved: the camera app may turn the phone or push this screen out of memory before the photo is back.
+    var pending by rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
     val shoot = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = pending ?: return@rememberLauncherForActivityResult
         pending = null
@@ -300,6 +323,7 @@ private fun CameraButton(count: Int, actions: ComposerActions) {
     }
     IconButton(
         onClick = {
+            actions.onPickImages()
             val has = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             if (has) launchCamera() else ask.launch(android.Manifest.permission.CAMERA)
@@ -327,7 +351,10 @@ private fun PhotoButton(count: Int, actions: ComposerActions) {
         }
     }
     IconButton(
-        onClick = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        onClick = {
+            actions.onPickImages()
+            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        },
         enabled = count < MAX_COMPOSER_IMAGES,
         modifier = Modifier.size(48.dp).testTag("chat_attach"),
         colors = IconButtonDefaults.iconButtonColors(contentColor = UiColors.onBg, disabledContentColor = UiColors.subtle),
@@ -369,15 +396,15 @@ private fun AttachmentStrip(images: List<ComposerImage>, onRemove: (String) -> U
 private fun RecordingLine(rec: RecordingState, actions: ComposerActions) {
     when (rec) {
         RecordingState.Idle -> Unit
-        is RecordingState.Listening -> Text(
-            rec.partial.ifBlank { stringResource(R.string.chat_listening) },
-            color = UiColors.info,
-            fontStyle = FontStyle.Italic,
-            fontSize = 15.sp,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-        )
+        is RecordingState.Listening -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("chat_listening")) {
+            Text(stringResource(R.string.chat_listening), color = UiColors.info, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+            // The newest words: that is where the speaker is.
+            if (rec.partial.isNotBlank()) Text(lastWords(rec.partial), color = UiColors.onBg, fontSize = 15.sp, lineHeight = 20.sp)
+        }
+        is RecordingState.Writing -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("chat_writing")) {
+            Text(stringResource(R.string.chat_writing), color = UiColors.info, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+            if (rec.partial.isNotBlank()) Text(lastWords(rec.partial), color = UiColors.onBg, fontSize = 15.sp, lineHeight = 20.sp)
+        }
         is RecordingState.Confirm -> Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
                 .border(1.5.dp, UiColors.info, androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
@@ -410,10 +437,58 @@ private fun RecordingLine(rec: RecordingState, actions: ComposerActions) {
     }
 }
 
+/** The end of a long text, cut at a word. */
+internal fun lastWords(text: String, max: Int = 120): String {
+    val t = text.trim()
+    return if (t.length <= max) t else "…" + t.takeLast(max).dropWhile { !it.isWhitespace() }.trimStart()
+}
+
+/**
+ * The screen's state comes back a moment after each key. On a busy phone it is then older than the field; taking it over
+ * would delete the letters typed since. This tells such an echo from a text set by dictation or by sending.
+ */
+internal class TypedText(private var seen: String) {
+    private val waiting = ArrayDeque<String>()
+
+    /** The field now holds [text]; false when that is no news. */
+    fun report(text: String): Boolean {
+        if (text == (waiting.lastOrNull() ?: seen)) return false
+        waiting.addLast(text)
+        return true
+    }
+
+    /** The state now says [text]. True when it did not come from the field. */
+    fun setFromOutside(text: String): Boolean {
+        if (text == seen) return false
+        seen = text
+        val echo = waiting.indexOf(text)
+        if (echo < 0) waiting.clear() else repeat(echo + 1) { waiting.removeFirst() }
+        return echo < 0
+    }
+}
+
+private tailrec fun Context.activity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.activity()
+    else -> null
+}
+
+/** Nobody touches the phone while talking; a dark screen would cut the microphone off. */
+@Composable
+private fun KeepScreenOn(on: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, on) {
+        if (on) view.keepScreenOn = true
+        onDispose { if (on) view.keepScreenOn = false }
+    }
+}
+
 /** A press shorter than this is a tap, not a hold. */
 private const val TAP_MS = 400L
 
-/** Hold and talk, or tap, talk and tap again (a pause ends it too). A gesture that slides away drops the recording. */
+internal fun isHold(downMs: Long, upMs: Long): Boolean = upMs - downMs >= TAP_MS
+
+/** Tap, talk as long as you like and tap again; or hold while you talk. Only the user ends a recording. A gesture that slides away drops the recording. */
 @Composable
 private fun MicButton(rec: RecordingState, actions: ComposerActions) {
     val down by rememberUpdatedState(actions.onMicDown)
@@ -428,26 +503,27 @@ private fun MicButton(rec: RecordingState, actions: ComposerActions) {
     } else {
         1f
     }
-    val label = stringResource(R.string.chat_mic)
+    val label = stringResource(if (listening) R.string.chat_mic_stop else R.string.chat_mic)
     Box(
         Modifier
             .size(48.dp)
             .testTag("chat_mic")
             .semantics { contentDescription = label }
             .pointerInput(Unit) {
-                detectTapGestures(onPress = {
-                    if (wasListening) { // the second tap
-                        if (tryAwaitRelease()) up()
-                        return@detectTapGestures
-                    }
-                    val since = SystemClock.uptimeMillis()
-                    down()
+                awaitEachGesture {
+                    val press = awaitFirstDown().also { it.consume() }
+                    val second = wasListening
+                    if (!second) down()
+                    val lift = waitForUpOrCancellation()?.also { it.consume() }
+                    // The finger's own times: on a busy phone our clock would take a tap for a hold and end the recording.
+                    val held = lift != null && isHold(press.uptimeMillis, lift.uptimeMillis)
                     when {
-                        !tryAwaitRelease() -> cancel()
-                        SystemClock.uptimeMillis() - since >= TAP_MS -> up()
+                        second -> if (lift != null) up()
+                        lift == null -> cancel()
+                        held -> up()
                         // a tap: keep listening
                     }
-                })
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -456,7 +532,7 @@ private fun MicButton(rec: RecordingState, actions: ComposerActions) {
                 .border(1.5.dp, if (listening) UiColors.info else UiColors.outline, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Filled.Mic, null, tint = if (listening) UiColors.bg else UiColors.onBg, modifier = Modifier.size(22.dp))
+            Icon(if (listening) Icons.Filled.Stop else Icons.Filled.Mic, null, tint = if (listening) UiColors.bg else UiColors.onBg, modifier = Modifier.size(22.dp))
         }
     }
 }
@@ -465,7 +541,7 @@ private fun MicButton(rec: RecordingState, actions: ComposerActions) {
 @Composable
 private fun ComposerConfirmPreview() = UiMainTheme {
     Composer(
-        PreviewData.chatState.copy(recording = RecordingState.Confirm("check the build and push", 2)),
+        ComposerState(recording = RecordingState.Confirm("check the build and push", 2)),
         PreviewData.noActions,
         FocusRequester(),
     )
@@ -475,7 +551,7 @@ private fun ComposerConfirmPreview() = UiMainTheme {
 @Composable
 private fun ComposerTypingPreview() = UiMainTheme {
     Composer(
-        PreviewData.chatState.copy(composer = "Blue, and push when green"),
+        ComposerState(text = "Blue, and push when green"),
         PreviewData.noActions,
         FocusRequester(),
         info = { Text("Model: Opus", color = UiColors.muted, fontSize = 12.sp) },
@@ -486,7 +562,7 @@ private fun ComposerTypingPreview() = UiMainTheme {
 @Composable
 private fun ComposerRecordingErrorPreview() = UiMainTheme {
     Composer(
-        PreviewData.chatState.copy(recording = RecordingState.Error("The microphone did not start. Close other apps that record, then try again.")),
+        ComposerState(recording = RecordingState.Error("The microphone did not start. Close other apps that record, then try again.")),
         PreviewData.noActions,
         FocusRequester(),
     )

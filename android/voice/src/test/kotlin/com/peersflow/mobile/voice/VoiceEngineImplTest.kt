@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -153,5 +154,23 @@ class VoiceEngineImplTest {
         engine(null, null, cloud = cloud, device = device).speak("hej", null).await()
         engine(null, null, cloud = cloud, device = device, online = false).speak("offline", null).await()
         assertEquals(listOf("hej", "offline"), spoken)
+    }
+
+    @Test
+    fun keepListeningIgnoresSilenceButReportsARecordingThatBrokeOff() = runBlocking {
+        val file = Recording("openai-file")
+        val frames = TestAudio.frames(TestAudio.silence(300) + TestAudio.tone(800) + TestAudio.silence(5000))
+        val quiet = engine(null, file).listen(SttConfig(keepListening = true), TestAudio.ListSource(frames)) {}
+        withTimeout(5000) { while (file.frames.size < frames.size) delay(5) }
+        assertEquals(null, withTimeoutOrNull(300) { quiet.endOfSpeech.first() })
+        quiet.finish()
+
+        val broken = object : AudioSource {
+            override val sampleRate = 24000
+            override fun frames() = flow<ShortArray> { error("microphone taken") }
+        }
+        val h = engine(null, file).listen(SttConfig(keepListening = true), broken) {}
+        withTimeout(2000) { h.endOfSpeech.first() }
+        h.cancel()
     }
 }

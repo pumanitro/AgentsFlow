@@ -60,6 +60,7 @@ class DeliveryUiTest {
         assertTrue(t.startNewChat && t.retry && t.delete)
         assertEquals("The chat is not running", t.arg)
         // a new chat cannot take the photos along
-        assertFalse(deliveryText(d.copy(imageCount = 1), "LISA").startNewChat)
+        assertTrue(deliveryText(d.copy(imageCount = 1), "LISA").startNewChat)
+        assertTrue(deliveryText(d.copy(text = "", imageCount = 1), "LISA").startNewChat)
     }
 }

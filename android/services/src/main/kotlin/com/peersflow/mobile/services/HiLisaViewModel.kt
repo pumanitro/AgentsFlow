@@ -2,6 +2,13 @@ package com.peersflow.mobile.services
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.peersflow.mobile.ui.main.ComposerImage
+import com.peersflow.mobile.ui.main.ComposerState
+import com.peersflow.mobile.ui.main.Dictation
+import com.peersflow.mobile.ui.main.MAX_COMPOSER_IMAGES
+import com.peersflow.mobile.ui.main.RecordingState
+import com.peersflow.mobile.ui.main.TOO_MANY_PHOTOS
+import com.peersflow.mobile.ui.main.appendWords
 import com.peersflow.mobile.voice.Vad
 import com.peersflow.mobile.wire.AudioSource
 import com.peersflow.mobile.wire.ConnectionState
@@ -15,6 +22,7 @@ import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.SessionStore
+import com.peersflow.mobile.wire.SkillSummary
 import com.peersflow.mobile.wire.Sources
 import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.VoiceEngine
@@ -25,8 +33,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -75,7 +86,14 @@ data class HiLisaUiState(
     val models: List<ModelOption> = ModelCatalog.FALLBACK,
     /** Model alias for the new chat; "" = the Mac's default. */
     val model: String = "",
-)
+    /** Photos, microphone and "/" list of the typed card: the shared composer. */
+    val attachments: List<ComposerImage> = emptyList(),
+    val recording: RecordingState = RecordingState.Idle,
+    val skills: List<SkillSummary> = emptyList(),
+) {
+    val composerState: ComposerState
+        get() = ComposerState((phase as? Phase.Typing)?.text.orEmpty(), attachments, recording, greyed = connection != ConnectionState.ONLINE, skills)
+}
 
 /**
  * Hi LISA: listen → confirm with a 2-second countdown → send to the voice peer (new chat) or the last live voice chat.
@@ -92,6 +110,7 @@ class HiLisaViewModel(
     private val clock: () -> Long = System::currentTimeMillis,
     /** Whether the microphone is really recording for this overlay ([MicProbe]). */
     private val micOpen: () -> Boolean = { true },
+    private val hasMicPermission: () -> Boolean = { true },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(HiLisaUiState(connection = status.state.value, model = session.prefs.value.chatModel))
@@ -129,7 +148,57 @@ class HiLisaViewModel(
                 refreshContinue()
             }
         }
+        viewModelScope.launch {
+            _state.map { if (it.phase is Phase.Typing) peerOf(it.target) else null }.distinctUntilChanged().collectLatest { peerId ->
+                if (peerId == null) return@collectLatest
+                _state.update { it.copy(skills = emptyList()) }
+                val list = try { repo.skills(peerId) } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+                _state.update { it.copy(skills = list) }
+            }
+        }
     }
+
+    private fun peerOf(target: Target?): String? = when (target) {
+        is Target.NewChat -> target.peerId
+        is Target.Continue -> summaries.firstOrNull { it.id == target.conversationId }?.peerId
+        null -> null
+    }
+
+    // ---- the typed card ----
+
+    private val dictation = Dictation(
+        viewModelScope, voice, source, hasMicPermission,
+        show = { rec ->
+            VoiceTurn.micOpen.value = rec is RecordingState.Listening
+            _state.update { it.copy(recording = rec) }
+        },
+        heard = { words, end ->
+            updateTyping(appendWords(currentText(), words))
+            if (end == Dictation.End.SEND) send()
+        },
+    )
+
+    fun startDictation() { if (_state.value.phase is Phase.Typing) dictation.start() }
+
+    fun stopDictation() = dictation.stop()
+
+    fun cancelDictation() = dictation.cancel()
+
+    fun leaveDictation() = dictation.leave()
+
+    fun dismissRecordingError() = dictation.dismissError()
+
+    /** Send on the typed card; while recording it means "that was all, send it". */
+    fun sendTyped() = if (dictation.active) dictation.stop(Dictation.End.SEND) else send()
+
+    fun addImages(picked: List<ComposerImage>) {
+        val all = _state.value.attachments + picked
+        _state.update { it.copy(attachments = all.take(MAX_COMPOSER_IMAGES), notice = if (all.size > MAX_COMPOSER_IMAGES) TOO_MANY_PHOTOS else it.notice) }
+    }
+
+    fun removeImage(imageId: String) = _state.update { s -> s.copy(attachments = s.attachments.filterNot { it.id == imageId }) }
+
+    fun imageError(message: String) = _state.update { it.copy(notice = message) }
 
     /** What "continue" means now: the chat this session already talks to, else the last live voice chat. */
     private fun refreshContinue() {
@@ -160,7 +229,7 @@ class HiLisaViewModel(
         emptyTurns = 0
         stopListening()
         countdownJob?.cancel()
-        _state.update { it.copy(source = sourceLabel, closeRequested = false, followUp = false, mic = Mic.OPENING, notice = notice, phase = Phase.Listening("")) }
+        _state.update { it.copy(source = sourceLabel, closeRequested = false, followUp = false, mic = Mic.OPENING, notice = notice, attachments = emptyList(), phase = Phase.Listening("")) }
         refreshContinue()
         viewModelScope.launch {
             val models = try { repo.models() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
@@ -426,7 +495,8 @@ class HiLisaViewModel(
     /** Send now. From Confirm it is a spoken send (then listen again); from Typing it is a typed one (then close). */
     fun send(text: String = currentText()) {
         val body = text.trim()
-        if (body.isEmpty()) return
+        val photos = _state.value.attachments
+        if (body.isEmpty() && photos.isEmpty()) return
         val target = _state.value.target ?: return
         val spoken = _state.value.phase is Phase.Confirm
         val mine = showing
@@ -440,9 +510,9 @@ class HiLisaViewModel(
                 when (target) {
                     is Target.NewChat -> repo.startChat(
                         target.peerId, body, "voice", Instant.ofEpochMilli(clock()).toString(), Sources.VOICE,
-                        _state.value.model.ifEmpty { null },
+                        _state.value.model.ifEmpty { null }, null, photos.map { it.attachment },
                     )
-                    is Target.Continue -> repo.send(target.conversationId, body, Sources.VOICE)
+                    is Target.Continue -> repo.send(target.conversationId, body, Sources.VOICE, photos.map { it.attachment })
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -451,7 +521,8 @@ class HiLisaViewModel(
             }
             if (mine != showing) return@launch
             setPhase(Phase.Done(result, doneMessage(result, target)))
-            if (result is SendResult.Failed) return@launch
+            if (result is SendResult.Failed) return@launch   // the photos stay for "Edit and retry"
+            _state.update { it.copy(attachments = emptyList()) }
             val chat = if (spoken) chatOf(result, target, body) else null
             if (chat != null) {
                 followed = chat
@@ -507,6 +578,7 @@ class HiLisaViewModel(
     }
 
     private fun stopListening() {
+        dictation.cancel()
         listenJob?.cancel()
         listenJob = null
         watchJob?.cancel()

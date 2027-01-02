@@ -98,6 +98,17 @@ class InMemoryConversationRepository(
         return startChat(peerId, prompt, kind, spokenAt, source, model)
     }
 
+    /** One entry per [startChat] that carried photos, newest last. */
+    val startedImages = mutableListOf<List<ImageAttachment>>()
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String?, images: List<ImageAttachment>): SendResult {
+        if (images.isNotEmpty()) startedImages += images
+        return if (clientId != null) startChat(peerId, prompt, kind, spokenAt, source, model, clientId) else startChat(peerId, prompt, kind, spokenAt, source, model)
+    }
+
+    /** Photos [deliveryImages] still holds, by clientId. */
+    val heldImages = mutableMapOf<String, List<ImageAttachment>>()
+    override fun deliveryImages(clientId: String): List<ImageAttachment> = heldImages[clientId].orEmpty()
+
     override suspend fun retryDelivery(clientId: String): SendResult = record("retry", clientId, "")
 
     override suspend fun dismissDelivery(clientId: String) {

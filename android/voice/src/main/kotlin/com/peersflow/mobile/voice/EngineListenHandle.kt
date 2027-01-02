@@ -42,6 +42,7 @@ internal class EngineListenHandle(
     @Volatile private var failure: Throwable? = null
     @Volatile private var micFailed = false
     @Volatile private var partialJob: Job? = null
+    @Volatile private var overJob: Job? = null
     private val micLock = Any()
     private var micHeld = false
     private var over = false
@@ -51,6 +52,7 @@ internal class EngineListenHandle(
     private suspend fun run(primary: SttProvider?) {
         if (primary == null) {
             failure = IllegalStateException("no speech-to-text provider available")
+            brokeOff()
             return
         }
         val ok = withContext(NonCancellable) {
@@ -62,12 +64,15 @@ internal class EngineListenHandle(
                 switchToFallback(e)
             }
         }
-        if (!ok) return
+        if (!ok) {
+            brokeOff()
+            return
+        }
         if (provider?.id == "on-device") return
         try {
             source.frames().collect { frame ->
                 synchronized(captured) { captured += frame }
-                if (vad.push(frame) == VadEvent.SpeechEnd) end.tryEmit(Unit)
+                if (!config.keepListening && vad.push(frame) == VadEvent.SpeechEnd) end.tryEmit(Unit)
                 feed(frame)
             }
         } catch (e: CancellationException) {
@@ -75,7 +80,13 @@ internal class EngineListenHandle(
         } catch (e: Exception) {
             micFailed = true
             log.log("audio source failed: ${e.javaClass.simpleName}: ${e.message}")
+            brokeOff()
         }
+    }
+
+    /** Nothing records any more: a turn that waits for the user's tap must not look as if it still listened. */
+    private fun brokeOff() {
+        if (config.keepListening) end.tryEmit(Unit)
     }
 
     /** The recognizer records by itself, so "Hi Lisa" must let go of the microphone here; [AudioCaptureSource] does it for the cloud. */
@@ -98,6 +109,8 @@ internal class EngineListenHandle(
         partialJob = scope.launch {
             s.partial.collect { if (it.isNotEmpty()) onPartial(it) }
         }
+        overJob?.cancel()
+        overJob = scope.launch { s.brokeOff.collect { brokeOff() } }
     }
 
     private suspend fun feed(frame: ShortArray) {
@@ -107,7 +120,7 @@ internal class EngineListenHandle(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            switchToFallback(e)
+            if (!switchToFallback(e)) brokeOff()
         }
     }
 
@@ -156,6 +169,7 @@ internal class EngineListenHandle(
         } finally {
             releaseMic()
             partialJob?.cancel()
+            overJob?.cancel()
         }
     }
 
@@ -212,6 +226,7 @@ internal class EngineListenHandle(
         session?.cancel()
         releaseMic()
         partialJob?.cancel()
+        overJob?.cancel()
     }
 
     private companion object {

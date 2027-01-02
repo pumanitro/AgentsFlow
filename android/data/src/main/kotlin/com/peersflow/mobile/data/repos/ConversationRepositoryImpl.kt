@@ -35,6 +35,7 @@ import com.peersflow.mobile.wire.ReplyRequest
 import com.peersflow.mobile.wire.ReplyResponse
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerEvent
+import com.peersflow.mobile.wire.ServerFeatures
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.SpawnConversationRequest
@@ -377,10 +378,18 @@ class ConversationRepositoryImpl(
     override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String): SendResult =
         deliver(spawnRequest(peerId, prompt, kind, spokenAt, source, model, clientId))
 
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String?, images: List<ImageAttachment>): SendResult {
+        val r = spawnRequest(peerId, prompt, kind, spokenAt, source, model, clientId ?: newId(), images)
+        return if (clientId != null) deliver(r) else push(r, tracked = false)
+    }
+
+    override fun deliveryImages(clientId: String): List<ImageAttachment> =
+        inFlight.value.firstOrNull { it.delivery.clientId == clientId }?.request?.images.orEmpty()
+
     // A queued chat loses its model: the outbox table has no column for it (no schema change in this run).
-    private fun spawnRequest(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String) = SendRequest(
+    private fun spawnRequest(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String, images: List<ImageAttachment> = emptyList()) = SendRequest(
         OutboxItem(clientId, OutboxKind.SPAWN, null, peerId, prompt, source, chatKind = kind, spokenAt = spokenAt, createdAt = nextStamp()),
-        model = model?.takeIf { it.isNotBlank() },
+        model = model?.takeIf { it.isNotBlank() }, images = images,
     )
 
     override suspend fun fork(id: String): ForkResult {
@@ -489,9 +498,14 @@ class ConversationRepositoryImpl(
         val req = SpawnConversationRequest(
             peerId = item.peerId!!, prompt = item.text, kind = item.chatKind, model = r.model,
             contract = if (item.chatKind == "voice") "until-done" else null,
-            clientId = item.id, spokenAt = item.spokenAt, source = item.source,
+            clientId = item.id, spokenAt = item.spokenAt, source = item.source, images = r.images,
         )
-        val answer = if (online()) api.spawn(req) else NO_CONNECTION
+        val answer = when {
+            !online() -> NO_CONNECTION
+            // An older Mac app would start the chat and drop the photos without a word.
+            r.images.isNotEmpty() && !takesSpawnImages() -> ApiResult.Err("unsupported", PHOTOS_NEED_UPDATE)
+            else -> api.spawn(req)
+        }
         val result = when (answer) {
             is ApiResult.Ok -> SendResult.Sent(null, answer.value.conversationId)
             is ApiResult.Err -> if (answer.transport) park(r, tracked) else SendResult.Failed(answer.message, notRunning = tracked && answer.code == "conflict")
@@ -626,6 +640,11 @@ class ConversationRepositoryImpl(
 
     // ---- helpers ----
 
+    private suspend fun takesSpawnImages(): Boolean {
+        val health = status.health.value ?: (api.health() as? ApiResult.Ok)?.value
+        return health != null && ServerFeatures.SPAWN_IMAGES in health.features
+    }
+
     private fun online() = status.state.value == ConnectionState.ONLINE
 
     private suspend fun enqueue(item: OutboxItem): SendResult {
@@ -728,6 +747,7 @@ class ConversationRepositoryImpl(
         const val FILL_EVERY_MS = 5_000L
         const val OFFLINE = "The Mac is not reachable right now"
         const val FORK_NEEDS_UPDATE = "Update Peers Flow on the Mac to fork chats from the phone"
+        const val PHOTOS_NEED_UPDATE = "Restart Peers Flow on the Mac to start a chat with photos. Your message is still here."
         const val PHOTOS_GONE = "The photos are no longer available. Send the message again."
         const val NOT_WAITING = "This message is no longer waiting to be sent"
         const val VIA_FORK_START = "fork-start"

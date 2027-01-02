@@ -287,6 +287,22 @@ class RepositoriesTest {
         assertEquals(listOf("k1" to listOf(photo), "k1" to listOf(photo)), api.replyRequests.map { it.clientId to it.images })
     }
 
+    @Test fun aNewChatCarriesPhotosOnlyToAMacThatTakesThem() = runTest(UnconfinedTestDispatcher()) {
+        val status = FakeServerStatus(ConnectionState.ONLINE)
+        val repo = repo(status = status)
+        status.health.value = ServerHealth(hostname = "mac", appVersion = "12", now = "x")   // an older Mac app would drop them silently
+        val refused = repo.startChat("p1", "look", "chat", null, "phone", "opus", "k1", listOf(photo))
+        assertTrue((refused as SendResult.Failed).message.startsWith("Restart Peers Flow on the Mac"))
+        assertTrue(api.spawnRequests.isEmpty())
+        assertEquals(listOf(photo), repo.deliveryImages("k1"))
+
+        status.health.value = status.health.value!!.copy(features = listOf("spawn-images"))
+        assertTrue(repo.retryDelivery("k1") is SendResult.Sent)
+        repo.startChat("p1", "look", "voice", null, "voice", null, null, listOf(photo))
+        assertEquals(listOf(listOf(photo), listOf(photo)), api.spawnRequests.map { it.images })
+        assertEquals("k1", api.spawnRequests[0].clientId)
+    }
+
     @Test fun dismissRemovesBothKinds() = runTest(UnconfinedTestDispatcher()) {
         val repo = repo()
         api.replyScript += listOf(conflict, noAnswer)

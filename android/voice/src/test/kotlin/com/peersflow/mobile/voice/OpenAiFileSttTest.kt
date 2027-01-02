@@ -68,4 +68,26 @@ class OpenAiFileSttTest {
             assertTrue(!e.message!!.contains("sk-"))
         }
     }
+
+    @Test
+    fun aLongRecordingGoesInPartsCutAtAPauseAndNothingIsLost() {
+        val loud = ShortArray(100) { 1000 }
+        val frames = (0 until 50).map { if (it == 17) ShortArray(100) else loud.copyOf().also { f -> f[0] = it.toShort() } }
+        val parts = OpenAiFileSttSession.parts(frames, maxSamples = 2_000, quietSamples = 500)
+        assertEquals(17, parts[0].size)                       // the quiet frame, not the middle of a word
+        assertEquals(frames, parts.flatten())
+        assertTrue(parts.all { p -> p.sumOf { it.size } <= 2_000 })
+        assertEquals(1, OpenAiFileSttSession.parts(emptyList(), 2_000, 500).size)
+    }
+
+    @Test
+    fun thePartsOfALongRecordingAreJoined() = runBlocking {
+        repeat(2) { server.enqueue(MockResponse().setBody("""{"text":"part $it"}""")) }
+        val stt = OpenAiFileStt({ "test-key" }, OkHttpClient(), baseUrl = server.url("/").toString().trimEnd('/'))
+        val session = stt.start(SttConfig(sampleRate = 1000))
+        repeat(300) { session.feed(ShortArray(1000) { 100 }) }
+        val r = session.finish()
+        assertEquals("part 0 part 1", r.text)
+        assertEquals(300_000L, r.durationMs)
+    }
 }

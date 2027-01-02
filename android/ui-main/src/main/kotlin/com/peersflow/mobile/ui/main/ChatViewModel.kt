@@ -13,7 +13,6 @@ import com.peersflow.mobile.wire.Delivery
 import com.peersflow.mobile.wire.DeliveryStage
 import com.peersflow.mobile.wire.ForkResult
 import com.peersflow.mobile.wire.ImageAttachment
-import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.MessageEntry
 import com.peersflow.mobile.wire.MessageKinds
 import com.peersflow.mobile.wire.ModelCatalog
@@ -22,12 +21,10 @@ import com.peersflow.mobile.wire.SendOps
 import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.Sources
-import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.VoiceEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,7 +36,6 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
@@ -47,6 +43,8 @@ sealed interface RecordingState {
     data object Idle : RecordingState
     data class Listening(val partial: String) : RecordingState
     data class Confirm(val text: String, val secondsLeft: Int) : RecordingState
+    /** Recording is over, the words are on their way. */
+    data class Writing(val partial: String) : RecordingState
     data class Error(val msg: String) : RecordingState
 }
 
@@ -59,6 +57,8 @@ enum class TopAction { STOP, DONE, REOPEN }
 /** A photo picked in the composer: the bytes to upload plus a small preview (an ImageBitmap; null in tests). */
 data class ComposerImage(val id: String, val attachment: ImageAttachment, val preview: androidx.compose.ui.graphics.ImageBitmap? = null)
 
+const val TOO_MANY_PHOTOS = "At most 6 photos per message"
+
 /** Most photos one message may carry (the Mac enforces the same cap). */
 const val MAX_COMPOSER_IMAGES = 6
 
@@ -69,7 +69,7 @@ const val MAX_COMPOSER_IMAGES = 6
 internal data class ChatHandoff(val conversationId: String, val delivery: Delivery, val agentName: String, val model: String?) {
     fun detail() = ConversationDetail(
         ConversationSummary(
-            id = conversationId, peerId = delivery.peerId.orEmpty(), peerName = agentName, title = delivery.text.trim().lineSequence().first().take(80),
+            id = conversationId, peerId = delivery.peerId.orEmpty(), peerName = agentName, title = delivery.text.trim().lineSequence().first().take(80).ifEmpty { "Photo" },
             state = ConvStates.STARTING, model = model, createdAt = "", updatedAt = "",
         ),
     )
@@ -123,6 +123,8 @@ data class ChatUiState(
 
     val greyed: Boolean get() = connection != ConnectionState.ONLINE
 
+    val composerState: ComposerState get() = ComposerState(composer, attachments, recording, greyed, skills)
+
     val state: String get() = detail?.job?.state ?: detail?.summary?.state ?: ""
 
     /** working | blocked | starting ⇒ the composer shows Stop; otherwise Done / Reopen. */
@@ -167,10 +169,7 @@ class ChatViewModel(
     )
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
-    private var listenHandle: ListenHandle? = null
-    private var endOfSpeechJob: Job? = null
     private var countdownJob: Job? = null
-    private var errorJob: Job? = null
     private var toastSeq = 0L
     private var olderPossible = true
 
@@ -234,7 +233,7 @@ class ChatViewModel(
     }
 
     override fun onCleared() {
-        listenHandle?.cancel()
+        dictation.release()
         repo.close(id)
     }
 
@@ -243,7 +242,10 @@ class ChatViewModel(
 
     fun setComposer(text: String) = _state.update { it.copy(composer = text) }
 
+    /** Takes along what is being said, or what was said and waits for its countdown. */
     fun send() {
+        if (dictation.active) return dictation.stop(Dictation.End.SEND)
+        cancelConfirm()
         val text = _state.value.composer.trim()
         val images = _state.value.attachments
         if (text.isEmpty() && images.isEmpty()) return
@@ -253,10 +255,10 @@ class ChatViewModel(
         }
     }
 
-    fun addImages(picked: List<ComposerImage>) = _state.update { s ->
-        val room = MAX_COMPOSER_IMAGES - s.attachments.size
-        if (picked.size > room) toast("At most $MAX_COMPOSER_IMAGES photos per message")
-        s.copy(attachments = s.attachments + picked.take(room.coerceAtLeast(0)))
+    fun addImages(picked: List<ComposerImage>) {
+        val all = _state.value.attachments + picked
+        if (all.size > MAX_COMPOSER_IMAGES) toast(TOO_MANY_PHOTOS)
+        _state.update { it.copy(attachments = all.take(MAX_COMPOSER_IMAGES)) }
     }
 
     fun removeImage(imageId: String) = _state.update { s -> s.copy(attachments = s.attachments.filterNot { it.id == imageId }) }
@@ -294,24 +296,22 @@ class ChatViewModel(
         viewModelScope.launch { repo.dismissDelivery(clientId) }
     }
 
-    private fun sendVoice(text: String) {
-        viewModelScope.launch { deliver(text, Sources.VOICE) }
-    }
-
     /** The chat does not run any more: send the failed message as the first one of a new chat with the same agent. */
     fun startNewChat(clientId: String) {
         val failed = _state.value.deliveries.firstOrNull { it.clientId == clientId } ?: return
         val peerId = _state.value.detail?.summary?.peerId ?: failed.peerId ?: return
         if (_state.value.notice != null) return
+        val photos = repo.deliveryImages(clientId)
+        if (photos.size < failed.imageCount) return toast("The photos are no longer available. Send the message again.")
         val mine = Restart(UUID.randomUUID().toString(), replaces = clientId)
         restart = mine
         _state.update { it.copy(notice = ChatNotice.STARTING_CHAT) }
         viewModelScope.launch {
-            val r = finishing { repo.startChat(peerId, failed.text, "chat", null, Sources.PHONE, null, mine.clientId) }
+            val r = finishing { repo.startChat(peerId, failed.text, "chat", null, Sources.PHONE, null, mine.clientId, photos) }
             if (restart !== mine) return@launch   // already opened
             if (r is SendResult.Sent && r.conversationId != null) {
                 openRestarted(r.conversationId!!, deliveryNow(mine.clientId) ?: Delivery(mine.clientId, SendOps.SPAWN, null, peerId, failed.text,
-                    Sources.PHONE, DeliveryStage.DELIVERED, createdAt = System.currentTimeMillis()))
+                    Sources.PHONE, DeliveryStage.DELIVERED, createdAt = System.currentTimeMillis(), imageCount = photos.size))
                 return@launch
             }
             restart = null
@@ -403,63 +403,31 @@ class ChatViewModel(
         it.copy(expandedTools = if (entryId in it.expandedTools) it.expandedTools - entryId else it.expandedTools + entryId)
     }
 
-    // ---- hold-to-talk ----
+    // ---- dictation: see [Dictation]; once the user stops it, a short countdown sends everything in the composer ----
 
-    fun startListening() {
-        if (listenHandle != null || _state.value.recording is RecordingState.Confirm) return
-        if (!hasMicPermission()) {
-            showRecordingError("Microphone permission needed")
-            return
-        }
-        errorJob?.cancel()
-        _state.update { it.copy(recording = RecordingState.Listening("")) }
-        val handle = try {
-            voice.listen(SttConfig(keywords = voice.vocabulary.value), source) { partial ->
-                _state.update { s -> if (s.recording is RecordingState.Listening) s.copy(recording = RecordingState.Listening(partial)) else s }
+    private val dictation = Dictation(
+        viewModelScope, voice, source, hasMicPermission,
+        show = { rec -> _state.update { it.copy(recording = rec) } },
+        heard = { words, end ->
+            if (end == Dictation.End.STOPPED) startCountdown(words)
+            else {
+                _state.update { it.copy(composer = appendWords(it.composer, words)) }
+                if (end == Dictation.End.SEND) send()
             }
-        } catch (e: Exception) {
-            showRecordingError(e.message ?: "Could not start the microphone")
-            return
-        }
-        listenHandle = handle
-        endOfSpeechJob = viewModelScope.launch {
-            withTimeoutOrNull(MAX_LISTEN_MS) { handle.endOfSpeech.firstOrNull() ?: awaitCancellation() }
-            stopListening()
-        }
-    }
+        },
+    )
 
-    /** Mic released (or the VAD heard the end of speech): transcribe and open the cancel window. */
-    fun stopListening() {
-        val handle = listenHandle ?: return
-        listenHandle = null
-        endOfSpeechJob?.cancel()
-        endOfSpeechJob = null
-        viewModelScope.launch {
-            val result = try {
-                handle.finish()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showRecordingError(e.message ?: "Could not understand the recording")
-                return@launch
-            }
-            val text = result.text.trim()
-            if (text.isEmpty()) {
-                showRecordingError("Did not catch that — try again")
-                return@launch
-            }
-            startCountdown(text)
-        }
-    }
+    fun startListening() { if (_state.value.recording !is RecordingState.Confirm) dictation.start() }
+
+    /** Mic released or tapped again. */
+    fun stopListening() = dictation.stop()
 
     /** The gesture was abandoned (finger slid away, screen left): drop the recording without sending. */
-    fun cancelListening() {
-        val handle = listenHandle ?: return
-        listenHandle = null
-        endOfSpeechJob?.cancel()
-        handle.cancel()
-        _state.update { it.copy(recording = RecordingState.Idle) }
-    }
+    fun cancelListening() = dictation.cancel()
+
+    fun leave() = dictation.leave()
+
+    fun dismissRecordingError() = dictation.dismissError()
 
     private fun startCountdown(text: String) {
         countdownJob?.cancel()
@@ -468,36 +436,25 @@ class ChatViewModel(
                 _state.update { it.copy(recording = RecordingState.Confirm(text, s)) }
                 delay(1_000)
             }
-            _state.update { it.copy(recording = RecordingState.Idle) }
-            sendVoice(text)
+            // All of it goes together: typed text and photos must not stay behind.
+            moveConfirmToComposer()
+            deliver(_state.value.composer.trim(), Sources.VOICE, _state.value.attachments)
         }
     }
 
     /** Cancel inside the 3 s window: nothing is sent, the words move into the composer. */
-    fun cancelConfirm() = moveConfirmToComposer()
+    fun cancelConfirm() {
+        countdownJob?.cancel()
+        countdownJob = null
+        moveConfirmToComposer()
+    }
 
-    fun editConfirm() = moveConfirmToComposer()
+    fun editConfirm() = cancelConfirm()
 
     private fun moveConfirmToComposer() {
         val confirm = _state.value.recording as? RecordingState.Confirm ?: return
-        countdownJob?.cancel()
-        countdownJob = null
-        _state.update { s ->
-            val merged = if (s.composer.isBlank()) confirm.text else s.composer.trimEnd() + " " + confirm.text
-            s.copy(recording = RecordingState.Idle, composer = merged)
-        }
+        _state.update { it.copy(recording = RecordingState.Idle, composer = appendWords(it.composer, confirm.text)) }
     }
-
-    private fun showRecordingError(msg: String) {
-        errorJob?.cancel()
-        _state.update { it.copy(recording = RecordingState.Error(msg)) }
-        errorJob = viewModelScope.launch {
-            delay(RECORDING_ERROR_MS)
-            dismissRecordingError()
-        }
-    }
-
-    fun dismissRecordingError() = _state.update { if (it.recording is RecordingState.Error) it.copy(recording = RecordingState.Idle) else it }
 
     // ---- helpers ----
 
@@ -517,14 +474,10 @@ class ChatViewModel(
     companion object {
         const val QUEUED = "Queued — the Mac is off, it will be sent when it is back"
         private const val EMPTY_AFTER_MS = 1_500L
-        private const val MAX_LISTEN_MS = 120_000L   // a tapped microphone must not stay open for good
         /** The Mac numbers its copies: "V2 · Fix the parser". */
         private val COPY_PREFIX = Regex("^V\\d+ · ")
     }
 }
-
-/** How long a recording error stays on screen; a tap closes it sooner. */
-internal const val RECORDING_ERROR_MS = 6_000L
 
 /** The repository answers with a value; anything thrown on the way becomes one too. */
 internal suspend fun safeFork(repo: ConversationRepository, id: String): ForkResult {

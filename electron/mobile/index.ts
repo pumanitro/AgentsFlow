@@ -180,6 +180,7 @@ export const startMobileGateway: StartMobileGateway = async (deps) => {
     paused: paused(),
     load1: os.loadavg()[0] ?? null,
     lastOutage: heartbeat.lastOutage(),
+    features: ['spawn-images'],
   });
 
   const ctx: ApiContext = {

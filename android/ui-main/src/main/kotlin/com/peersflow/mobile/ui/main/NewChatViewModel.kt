@@ -10,7 +10,6 @@ import com.peersflow.mobile.wire.ConversationRepository
 import com.peersflow.mobile.wire.DefaultAgent
 import com.peersflow.mobile.wire.Delivery
 import com.peersflow.mobile.wire.DeliveryStage
-import com.peersflow.mobile.wire.ListenHandle
 import com.peersflow.mobile.wire.ModelCatalog
 import com.peersflow.mobile.wire.ModelOption
 import com.peersflow.mobile.wire.PeerSummary
@@ -19,13 +18,9 @@ import com.peersflow.mobile.wire.SendResult
 import com.peersflow.mobile.wire.ServerStatusRepository
 import com.peersflow.mobile.wire.SessionStore
 import com.peersflow.mobile.wire.Sources
-import com.peersflow.mobile.wire.SttConfig
 import com.peersflow.mobile.wire.VoiceEngine
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +28,6 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /** Where the draft screen goes after a send: into the new chat, or back with a short note (a string resource). */
@@ -49,6 +43,7 @@ data class NewChatUiState(
     /** Model alias for the new chat; "" = the Mac's default. */
     val model: String = "",
     val text: String = "",
+    val attachments: List<ComposerImage> = emptyList(),
     val recording: RecordingState = RecordingState.Idle,
     val connection: ConnectionState = ConnectionState.ONLINE,
     /** The first message on its way, or what stopped it. */
@@ -61,7 +56,7 @@ data class NewChatUiState(
     val peer: PeerSummary? get() = peers.firstOrNull { it.id == peerId }
     val agentName: String get() = peer?.name.orEmpty()
     val modelLabel: String get() = ModelCatalog.label(models, model)
-    val canSend: Boolean get() = text.isNotBlank() && peerId != null && !sending
+    val canSend: Boolean get() = (text.isNotBlank() || attachments.isNotEmpty()) && peerId != null && !sending
 }
 
 /** Draft of a new chat: agent (LISA by default), model and the first message. */
@@ -84,13 +79,10 @@ class NewChatViewModel(
 
     /** The user picked an agent on this screen: later peer-list updates must not move it. */
     private var picked = false
-    private var listenHandle: ListenHandle? = null
-    private var endOfSpeechJob: Job? = null
-    private var errorJob: Job? = null
     private var toastSeq = 0L
 
     /** One send of this draft; a retry is a new attempt with the same id. */
-    private class Attempt(val clientId: String, val peerId: String, val text: String, val model: String?)
+    private class Attempt(val clientId: String, val peerId: String, val text: String, val model: String?, val images: List<ComposerImage>)
     private var attempt: Attempt? = null
     private var left = false
 
@@ -120,7 +112,7 @@ class NewChatViewModel(
     }
 
     override fun onCleared() {
-        listenHandle?.cancel()
+        dictation.release()
     }
 
     private fun setPeer(peerId: String?) {
@@ -156,16 +148,17 @@ class NewChatViewModel(
     // ---- send ----
 
     fun send() {
+        if (dictation.active) return dictation.stop(Dictation.End.SEND)
         val st = _state.value
         val text = st.text.trim()
-        if (text.isEmpty() || st.sending) return
+        if ((text.isEmpty() && st.attachments.isEmpty()) || st.sending) return
         val peerId = st.peerId ?: run { toast("Pick an agent first"); return }
         val model = st.model.ifEmpty { null }
         viewModelScope.launch {
             if (!gate.confirm("Start a new chat")) return@launch
             // An edited draft replaces the message that failed.
             attempt?.let { repo.dismissDelivery(it.clientId) }
-            val next = Attempt(UUID.randomUUID().toString(), peerId, text, model)
+            val next = Attempt(UUID.randomUUID().toString(), peerId, text, model, st.attachments)
             run(next) { start(next) }
         }
     }
@@ -174,28 +167,33 @@ class NewChatViewModel(
     fun retry() {
         val last = attempt ?: return
         if (_state.value.sending) return
-        val next = Attempt(last.clientId, last.peerId, last.text, last.model)
+        val next = Attempt(last.clientId, last.peerId, last.text, last.model, last.images)
         viewModelScope.launch {
             val known = repo.deliveries().firstOrNull().orEmpty().any { it.clientId == next.clientId }
             run(next) { if (known) repo.retryDelivery(next.clientId) else start(next) }
         }
     }
 
-    /** Drops the failed message together with its text, unless the text was edited since. */
+    /** Drops the failed message together with its text and photos, unless the text was edited since. */
     fun deleteDelivery() {
         val last = attempt ?: return
         attempt = null
-        _state.update { it.copy(delivery = null, sending = false, text = if (it.text.trim() == last.text) "" else it.text) }
+        _state.update { it.without(last).copy(delivery = null, sending = false) }
         viewModelScope.launch { repo.dismissDelivery(last.clientId) }
     }
 
-    private suspend fun start(a: Attempt) = repo.startChat(a.peerId, a.text, "chat", null, Sources.PHONE, a.model, a.clientId)
+    private suspend fun start(a: Attempt) = repo.startChat(a.peerId, a.text, "chat", null, Sources.PHONE, a.model, a.clientId, a.images.map { it.attachment })
+
+    private fun NewChatUiState.without(a: Attempt): NewChatUiState {
+        val gone = a.images.map { it.id }.toSet()
+        return copy(text = if (text.trim() == a.text) "" else text, attachments = attachments.filterNot { it.id in gone })
+    }
 
     private suspend fun run(a: Attempt, call: suspend () -> SendResult) {
         attempt = a
         // Shown before the repository says anything, so the tap answers at once.
-        val first = Delivery(a.clientId, SendOps.SPAWN, null, a.peerId, a.text, Sources.PHONE, DeliveryStage.SENDING, createdAt = System.currentTimeMillis())
-        _state.update { it.copy(delivery = first, sending = true, text = if (it.text.trim() == a.text) "" else it.text) }
+        val first = Delivery(a.clientId, SendOps.SPAWN, null, a.peerId, a.text, Sources.PHONE, DeliveryStage.SENDING, createdAt = System.currentTimeMillis(), imageCount = a.images.size)
+        _state.update { it.without(a).copy(delivery = first, sending = true) }
         val r = try {
             // Runs to its end even when the screen is left: the chat opens while the start is still running.
             withContext(NonCancellable) { call() }
@@ -223,8 +221,10 @@ class NewChatViewModel(
     private fun show(d: Delivery) {
         val failed = d.stage == DeliveryStage.FAILED
         _state.update { s ->
-            // Nothing is lost: the text of a failed message is back in the composer, ready to edit.
-            s.copy(delivery = d, sending = !failed, text = if (failed && s.sending) s.text.ifBlank { d.text } else s.text)
+            // Nothing is lost: the text and photos of a failed message are back in the composer, ready to edit.
+            val back = failed && s.sending
+            s.copy(delivery = d, sending = !failed, text = if (back) s.text.ifBlank { d.text } else s.text,
+                attachments = if (back) (attempt?.images.orEmpty() + s.attachments).distinctBy { it.id }.take(MAX_COMPOSER_IMAGES) else s.attachments)
         }
         // The Mac names the chat within a second; a start that failed has no chat worth opening.
         if (!failed) d.conversationId?.let { leave(NewChatExit.OpenChat(it)) }
@@ -241,79 +241,38 @@ class NewChatViewModel(
         _state.update { it.copy(exit = exit) }
     }
 
-    // ---- dictation: hold the mic, the words are appended, nothing is sent ----
+    // ---- dictation: see [Dictation]; the words are appended, only Send sends ----
 
-    fun startListening() {
-        if (listenHandle != null) return
-        if (!hasMicPermission()) {
-            showRecordingError("Microphone permission needed")
-            return
-        }
-        errorJob?.cancel()
-        _state.update { it.copy(recording = RecordingState.Listening("")) }
-        val handle = try {
-            voice.listen(SttConfig(keywords = voice.vocabulary.value), source) { partial ->
-                _state.update { s -> if (s.recording is RecordingState.Listening) s.copy(recording = RecordingState.Listening(partial)) else s }
-            }
-        } catch (e: Exception) {
-            showRecordingError(e.message ?: "Could not start the microphone")
-            return
-        }
-        listenHandle = handle
-        endOfSpeechJob = viewModelScope.launch {
-            withTimeoutOrNull(MAX_LISTEN_MS) { handle.endOfSpeech.firstOrNull() ?: awaitCancellation() }
-            stopListening()
-        }
+    private val dictation = Dictation(
+        viewModelScope, voice, source, hasMicPermission,
+        show = { rec -> _state.update { it.copy(recording = rec) } },
+        heard = { words, end ->
+            _state.update { it.copy(text = appendWords(it.text, words)) }
+            if (end == Dictation.End.SEND) send()
+        },
+    )
+
+    fun startListening() = dictation.start()
+
+    fun stopListening() = dictation.stop()
+
+    fun cancelListening() = dictation.cancel()
+
+    fun leave() = dictation.leave()
+
+    fun dismissRecordingError() = dictation.dismissError()
+
+    // ---- photos ----
+
+    fun addImages(picked: List<ComposerImage>) {
+        val all = _state.value.attachments + picked
+        if (all.size > MAX_COMPOSER_IMAGES) toast(TOO_MANY_PHOTOS)
+        _state.update { it.copy(attachments = all.take(MAX_COMPOSER_IMAGES)) }
     }
 
-    fun stopListening() {
-        val handle = listenHandle ?: return
-        listenHandle = null
-        endOfSpeechJob?.cancel()
-        endOfSpeechJob = null
-        viewModelScope.launch {
-            val result = try {
-                handle.finish()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showRecordingError(e.message ?: "Could not understand the recording")
-                return@launch
-            }
-            val words = result.text.trim()
-            if (words.isEmpty()) {
-                showRecordingError("Did not catch that — try again")
-                return@launch
-            }
-            _state.update { s ->
-                val merged = if (s.text.isBlank()) words else s.text.trimEnd() + " " + words
-                s.copy(recording = RecordingState.Idle, text = merged)
-            }
-        }
-    }
+    fun removeImage(imageId: String) = _state.update { s -> s.copy(attachments = s.attachments.filterNot { it.id == imageId }) }
 
-    fun cancelListening() {
-        val handle = listenHandle ?: return
-        listenHandle = null
-        endOfSpeechJob?.cancel()
-        handle.cancel()
-        _state.update { it.copy(recording = RecordingState.Idle) }
-    }
-
-    private fun showRecordingError(msg: String) {
-        errorJob?.cancel()
-        _state.update { it.copy(recording = RecordingState.Error(msg)) }
-        errorJob = viewModelScope.launch {
-            delay(RECORDING_ERROR_MS)
-            dismissRecordingError()
-        }
-    }
-
-    fun dismissRecordingError() = _state.update { if (it.recording is RecordingState.Error) it.copy(recording = RecordingState.Idle) else it }
+    fun imageError(message: String) = toast(message)
 
     private fun toast(message: String) = _state.update { it.copy(toast = Toast(message, ++toastSeq)) }
-
-    companion object {
-        private const val MAX_LISTEN_MS = 120_000L   // a tapped microphone must not stay open for good
-    }
 }

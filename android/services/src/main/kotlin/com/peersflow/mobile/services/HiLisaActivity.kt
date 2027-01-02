@@ -45,7 +45,8 @@ class HiLisaActivity : ComponentActivity() {
         viewModelFactory {
             initializer {
                 val d = ServicesHost.deps
-                HiLisaViewModel(d.repo, d.session, d.voice, d.status, d.audio, micOpen = MicProbe(applicationContext))
+                HiLisaViewModel(d.repo, d.session, d.voice, d.status, d.audio, micOpen = MicProbe(applicationContext),
+                    hasMicPermission = { ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED })
             }
         }
     }

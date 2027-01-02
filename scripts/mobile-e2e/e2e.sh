@@ -108,10 +108,10 @@ step_c_spawn() {
   local t0
   "${A[@]}" shell am start -n "$PKG/com.peersflow.mobile.services.HiLisaActivity" \
     --es typed "\"Hello from the phone e2e\"" --es source e2e >/dev/null
-  $UI wait hilisa_send 10
+  $UI wait chat_send 10
   shot 04-hilisa.png
   t0=$(now_ms)
-  $UI tap hilisa_send
+  $UI tap chat_send
   poll 30 voice_conv || die "no voice conversation in the isolated store after 30 s"
   save VOICE_ID "$(voice_conv)"
   echo "  voice conversation $VOICE_ID"

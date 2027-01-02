@@ -69,8 +69,7 @@ internal fun deliveryText(d: Delivery, agentName: String): DeliveryText {
             DeliveryText(
                 if (reason != null) R.string.delivery_failed else R.string.delivery_failed_no_reason, reason, DeliveryTone.ERROR,
                 retry = true, delete = true,
-                // A new chat takes text only: offering it for a photo message would drop the photos silently.
-                startNewChat = d.notRunning && d.imageCount == 0 && d.text.isNotBlank(),
+                startNewChat = d.notRunning && (d.text.isNotBlank() || d.imageCount > 0),
             )
         }
     }

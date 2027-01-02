@@ -326,6 +326,28 @@ test('spawn chat passes the prompt verbatim', async () => {
   assert.equal(s.title, undefined);
 });
 
+const JPEG = { mime: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).toString('base64') };
+
+test('spawn with photos: saved on the Mac, their paths in the first prompt, text not needed', async () => {
+  const t = setup({ env: { HOME: homeWithVoiceSkill() } });
+  await t.call('POST /conversations', { body: { peerId: 'a', prompt: 'what is this', kind: 'chat', clientId: 'p1', images: [JPEG, JPEG] } });
+  const files = [...t.spawns[0].prompt.matchAll(/^\[Image #\d+\] (\/.+)$/gm)].map((m) => m[1]);
+  assert.equal(files.length, 2);
+  for (const f of files) assert.ok(fs.statSync(f).size > 0);
+  assert.ok(t.spawns[0].prompt.includes('what is this'));
+  assert.equal(t.spawns[0].title, undefined);   // named from its text, like any typed chat
+
+  await t.call('POST /conversations', { body: { peerId: 'a', prompt: '', kind: 'chat', clientId: 'p2', images: [JPEG] } });
+  assert.equal(t.spawns[1].title, 'Photo');
+  await t.call('POST /conversations', { body: { peerId: 'l', prompt: 'look', kind: 'voice', clientId: 'p3', images: [JPEG] } });
+  assert.equal(t.spawns[2].title, 'look');
+  assert.match(t.spawns[2].prompt, /^\/voice-task [^]*\[Image #1\] \//);
+
+  await rejects(t.call('POST /conversations', { body: { peerId: 'a', prompt: '', kind: 'chat', clientId: 'p4' } }), 400);
+  await rejects(t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'chat', clientId: 'p5', images: [{ mime: 'text/plain', data: 'AAAA' }] } }), 400);
+  assert.equal(t.spawns.length, 3);
+});
+
 test('spawn errors: bad kind 400, unknown peer 404, spawn throwing 503', async () => {
   const t = setup({ spawn: async () => { throw new Error('no pty'); } });
   await rejects(t.call('POST /conversations', { body: { peerId: 'a', prompt: 'x', kind: 'nope', clientId: 'c' } }), 400);

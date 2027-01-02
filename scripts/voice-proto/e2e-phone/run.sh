@@ -294,9 +294,9 @@ step_e() { # classic regression: typed Hi LISA starts a chat, the card closes, t
   open_home || return 1
   poll 60 online || die "the phone never said the Mac is online" || return 1
   sh_ am start -n "$PKG/com.peersflow.mobile.services.HiLisaActivity" --es typed "'Hello from the phone $tag'" --es source e2e >/dev/null
-  ui wait hilisa_send 30 >/dev/null || die "the typed Hi LISA screen did not open" || return 1
+  ui wait chat_send 30 >/dev/null || die "the typed Hi LISA screen did not open" || return 1
   shot classic-typed-1.0
-  ui tap hilisa_send
+  ui tap chat_send
   poll 90 voice_conv "$tag" || die "no voice chat in the isolated store" || return 1
   id=$(voice_conv "$tag"); note "voice chat $id"
   poll 30 closed_card || die "the card did not close by itself after a typed send" || return 1

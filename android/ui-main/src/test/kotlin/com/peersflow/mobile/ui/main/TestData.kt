@@ -41,6 +41,7 @@ internal class ScriptedRepo(
 ) : ConversationRepository by base {
     var sendResult: SendResult = SendResult.Sent(null)
     val sends = mutableListOf<Triple<String, String, String>>() // id, text, source
+    val sentImages = mutableListOf<List<com.peersflow.mobile.wire.ImageAttachment>>()
     val starts = mutableListOf<Pair<String, String>>() // peerId, prompt
 
     override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
@@ -56,6 +57,7 @@ internal class ScriptedRepo(
     // The overloads with a clientId are the ones the screens call; `by base` would bypass the recording.
     override suspend fun send(id: String, text: String, source: String, images: List<com.peersflow.mobile.wire.ImageAttachment>, clientId: String): SendResult {
         base.clientIds += clientId
+        sentImages += images
         sends += Triple(id, text, source)
         hold?.await()
         finished++
@@ -68,6 +70,11 @@ internal class ScriptedRepo(
         hold?.await()
         finished++
         return r
+    }
+
+    override suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String?, images: List<com.peersflow.mobile.wire.ImageAttachment>): SendResult {
+        base.startedImages += images
+        return startChat(peerId, prompt, kind, spokenAt, source, model, clientId!!)
     }
 
     var retryResult: SendResult = SendResult.Sent(null)
@@ -105,3 +112,5 @@ internal class ScriptedRepo(
         return startResult
     }
 }
+
+internal fun photo(id: String) = ComposerImage(id, com.peersflow.mobile.wire.ImageAttachment("image/jpeg", "data-$id"))

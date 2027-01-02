@@ -39,6 +39,7 @@ kotlin {
 dependencies {
     implementation(project(":wire"))
     implementation(project(":voice"))
+    implementation(project(":ui-main"))   // the shared message composer
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.material3)

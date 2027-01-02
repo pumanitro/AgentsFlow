@@ -57,7 +57,10 @@ export interface ServerHealth {
   ok: true; hostname: string; appVersion: string; cliVersion: string; uptimeSec: number; now: string;
   devMode: boolean; paused: boolean; load1: number | null;
   lastOutage: { from: string; to: string; clean: boolean } | null;
+  features?: MobileFeature[];     // what this gateway can do beyond v1; a phone asks before it relies on one
 }
+/** 'spawn-images': POST /conversations takes `images`, like a reply does. */
+export type MobileFeature = 'spawn-images';
 export interface DeviceInfo { id: string; name: string; scopes: MobileScope[]; createdAt: string; lastSeenAt: string }
 export interface MeResponse { device: DeviceInfo; server: ServerHealth; voicePeerId: string | null }
 
@@ -76,6 +79,7 @@ export interface ReplyResponse { ok: boolean; via?: 'open-chat' | 'headless' | '
 export interface SpawnConversationRequest {
   peerId: string; prompt: string; kind: 'chat' | 'voice'; model?: string; contract?: RunContract;
   clientId: string; spokenAt?: string; source?: MessageSource;
+  images?: { mime: string; data: string }[];   // base64; needs the 'spawn-images' feature
 }
 export interface SpawnConversationResponse { conversationId: string; duplicate?: boolean }
 export interface ForkRequest { clientId: string }

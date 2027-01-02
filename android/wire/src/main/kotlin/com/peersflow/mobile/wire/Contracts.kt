@@ -3,6 +3,7 @@ package com.peersflow.mobile.wire
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 
 sealed interface ApiResult<out T> {
@@ -136,6 +137,14 @@ interface ConversationRepository {
   suspend fun send(id: String, text: String, source: String, images: List<ImageAttachment>, clientId: String): SendResult = send(id, text, source, images)
   suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String): SendResult =
     startChat(peerId, prompt, kind, spokenAt, source, model)
+  /** [startChat] with photos in the first message. [clientId] null = not tracked in [deliveries]. */
+  suspend fun startChat(peerId: String, prompt: String, kind: String, spokenAt: String?, source: String, model: String?, clientId: String?, images: List<ImageAttachment>): SendResult = when {
+    images.isNotEmpty() -> SendResult.Failed("photos are not supported here")
+    clientId != null -> startChat(peerId, prompt, kind, spokenAt, source, model, clientId)
+    else -> startChat(peerId, prompt, kind, spokenAt, source, model)
+  }
+  /** The photos of a send in [deliveries]; empty when they are no longer held. */
+  fun deliveryImages(clientId: String): List<ImageAttachment> = emptyList()
   suspend fun retryDelivery(clientId: String): SendResult = SendResult.Failed("retry is not supported")   // same clientId again: the Mac de-duplicates
   suspend fun dismissDelivery(clientId: String) {}                                                        // also removes its outbox item
   suspend fun fork(id: String): ForkResult = ForkResult.Failed("forking is not supported")
@@ -151,10 +160,14 @@ interface ServerStatusRepository { val state: StateFlow<ConnectionState>; val he
 interface ActionGate { suspend fun confirm(reason: String): Boolean }   // biometric; always true when disabled
 
 // voice
-data class SttConfig(val languages: List<String> = listOf("pl", "en"), val keywords: List<String> = emptyList(), val sampleRate: Int = 24000, val prompt: String? = null)
+data class SttConfig(val languages: List<String> = listOf("pl", "en"), val keywords: List<String> = emptyList(), val sampleRate: Int = 24000, val prompt: String? = null,
+  /** Record until told to stop: silence ends nothing, and `endOfSpeech` then only means that recording broke off. */
+  val keepListening: Boolean = false)
 data class SttResult(val text: String, val language: String?, val provider: String, val durationMs: Long)
 interface SttSession {
   val partial: StateFlow<String>
+  /** Fires when the session ended by itself and hears nothing more. */
+  val brokeOff: Flow<Unit> get() = emptyFlow()
   suspend fun feed(pcm16: ShortArray)
   suspend fun finish(): SttResult
   fun cancel()
@@ -170,7 +183,7 @@ interface ListenHandle {
   val endOfSpeech: Flow<Unit>
   suspend fun finish(): SttResult
   fun cancel()
-}   // endOfSpeech from VAD (1.2 s silence)
+}   // endOfSpeech from VAD (1.2 s silence), see SttConfig.keepListening
 interface VoiceEngine {
   fun listen(config: SttConfig, source: AudioSource, onPartial: (String) -> Unit): ListenHandle   // live → file fallback (1.5 s connect timeout / mid-utterance drop) → on-device when offline
   suspend fun speak(text: String, cacheKey: String?): TtsHandle                                   // openai → on-device
